@@ -1,11 +1,14 @@
 -- A key provider and its clocks, moved only by the test. The clock and the fetch count use atomic
--- increments, so one provider can serve concurrent requests.
+-- increments, so one provider can serve concurrent requests. A fetch can be held open so that
+-- requests overlap; every hold and every frozen wait ends after a few real seconds, so a lost
+-- wakeup fails a test instead of hanging it.
 mod FakeProvider do
 
   needs IO.Foreign
   needs IO.Mut
 
-  -- `numbers` holds both clocks and the fetch count. `replies` is keyed by URL path.
+  -- `numbers` holds both clocks, the fetch count and the hold counters. `replies` is keyed by URL
+  -- path.
   type Provider = { numbers : Vault(Int), replies : Vault(Oidc.Keys.Reply) }
 
   doc """A provider that fails every fetch, with the monotonic clock at 0 and the wall clock at the fixtures' time."""
@@ -41,11 +44,119 @@ mod FakeProvider do
     Vault.get_or(provider.numbers, "fetches", 0)
   end
 
+  doc """Hold the next fetch, after it has read its reply, until `release`. Holds are released in the order they were taken. A fetch held for 5 real seconds fails."""
+  fn hold(provider : Provider) : () do
+    let _ = Vault.incr(provider.numbers, "armed", 1)
+    ()
+  end
+
+  doc """Let the oldest held fetch finish."""
+  fn release(provider : Provider) : () do
+    let _ = Vault.incr(provider.numbers, "opened", 1)
+    ()
+  end
+
+  doc """Hold the next fetch until `waiters` pauses have been made. From now on a pause sleeps 1 real ms and leaves the manual clock alone, so waiters keep waiting however long the scheduler takes. After 10 real seconds pauses move the clock again, so a waiter that is never woken reaches its deadline instead of hanging."""
+  fn hold_until(provider : Provider, waiters : Int) : () do
+    Vault.set(provider.numbers, "pauses", 0)
+    Vault.set(provider.numbers, "target", waiters)
+    Vault.set(provider.numbers, "frozen_at", sys_uptime_ms())
+    Vault.set(provider.numbers, "frozen", 1)
+    hold(provider)
+  end
+
+  doc """How many fetches are held now."""
+  fn held(provider : Provider) : Int do
+    Vault.get_or(provider.numbers, "held", 0)
+  end
+
+  doc """How many held fetches gave up after 5 real seconds. Each of those failed."""
+  fn held_too_long(provider : Provider) : Int do
+    Vault.get_or(provider.numbers, "held_too_long", 0)
+  end
+
+  -- Sleeps 1 real ms at a time until `ready` or the real deadline. False if the deadline came first.
+  pfn wait_real(ready : () -> Bool, until_ms : Int) : Bool do
+    if ready() do
+      true
+    else
+      if sys_uptime_ms() >= until_ms do
+        false
+      else
+        do
+          sleep_ms(1)
+          wait_real(ready, until_ms)
+        end
+      end
+    end
+  end
+
+  doc """Wait, for at most 5 real seconds, until `n` fetches are held."""
+  fn wait_for_held(provider : Provider, n : Int) : Bool do
+    wait_real(fn () -> held(provider) >= n, sys_uptime_ms() + 5000)
+  end
+
+  doc """Wait, for at most 5 real seconds, until the manual clock reaches `ms`."""
+  fn wait_for_clock(provider : Provider, ms : Int) : Bool do
+    wait_real(
+      fn () -> Vault.get_or(provider.numbers, "monotonic", 0) >= ms,
+      sys_uptime_ms() + 5000
+    )
+  end
+
+  pfn gate_open(provider : Provider, gate : Int) : Bool do
+    let target = Vault.get_or(provider.numbers, "target", 0)
+    let pauses = Vault.get_or(provider.numbers, "pauses", 0)
+    Vault.get_or(provider.numbers, "opened", 0) >= gate || target > 0 && pauses >= target
+  end
+
+  -- False if the fetch was held and its hold ran out.
+  pfn pass_hold(provider : Provider) : Bool do
+    if Vault.incr(provider.numbers, "armed", -1) >= 0 do
+      do
+        let gate = Vault.incr(provider.numbers, "gates", 1)
+        let _ = Vault.incr(provider.numbers, "held", 1)
+        let through = wait_real(fn () -> gate_open(provider, gate), sys_uptime_ms() + 5000)
+        let _ = Vault.incr(provider.numbers, "held", -1)
+        let _ =
+          Vault.incr(
+            provider.numbers,
+            "held_too_long",
+            if through do 0 else 1 end
+          )
+        through
+      end
+    else
+      do
+        let _ = Vault.incr(provider.numbers, "armed", 1)
+        true
+      end
+    end
+  end
+
+  -- The reply is read before any hold, as by a fetch whose response is slow to finish.
   pfn answer(provider : Provider, url : Oidc.Source.Url) : Result(Oidc.Keys.Reply, String) do
     let _ = Vault.incr(provider.numbers, "fetches", 1)
-    match Vault.get(provider.replies, url.path) do
-    Some(reply) -> Ok(reply)
-    None -> Err("the provider is down")
+    let reply = Vault.get(provider.replies, url.path)
+    match (pass_hold(provider), reply) do
+    (true, Some(found)) -> Ok(found)
+    (false, _) -> Err("the fetch was held too long")
+    (_, None) -> Err("the provider is down")
+    end
+  end
+
+  pfn pause(provider : Provider, n : Int) : () do
+    if Vault.get_or(provider.numbers, "frozen", 0) == 1 do
+      do
+        let _ = Vault.incr(provider.numbers, "pauses", 1)
+        if sys_uptime_ms() - Vault.get_or(provider.numbers, "frozen_at", 0) > 10000 do
+          Vault.set(provider.numbers, "frozen", 0)
+        else
+          sleep_ms(1)
+        end
+      end
+    else
+      advance_ms(provider, n)
     end
   end
 
@@ -57,7 +168,7 @@ mod FakeProvider do
       end,
       wall_s: fn () -> Vault.get(provider.numbers, "wall"),
       monotonic_ms: fn () -> Vault.get_or(provider.numbers, "monotonic", 0),
-      pause_ms: fn n -> advance_ms(provider, n)
+      pause_ms: fn n -> pause(provider, n)
     }
   end
 

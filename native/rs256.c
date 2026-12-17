@@ -7,6 +7,29 @@
 #include <openssl/evp.h>
 #include <openssl/param_build.h>
 #include <openssl/rsa.h>
+#include <pthread.h>
+#include <signal.h>
+
+/* On macOS a pthread rwlock can lose a wakeup when a signal interrupts its waiters, and then no
+   thread ever gets it again. The March scheduler interrupts its threads with a signal to preempt
+   them, and OpenSSL takes rwlocks inside every verification, so concurrent verifications hung for
+   good. Asynchronous signals are held back while OpenSSL runs and delivered when it returns.
+   Faults are left unblocked so that a crash is still reported. */
+static void hold_signals(sigset_t *saved) {
+    sigset_t held;
+    sigfillset(&held);
+    sigdelset(&held, SIGSEGV);
+    sigdelset(&held, SIGBUS);
+    sigdelset(&held, SIGFPE);
+    sigdelset(&held, SIGILL);
+    pthread_sigmask(SIG_BLOCK, &held, saved);
+}
+
+static void restore_signals(const sigset_t *saved) {
+    pthread_sigmask(SIG_SETMASK, saved, NULL);
+}
+
+static int64_t verify(march_slice n_bytes, march_slice message, march_slice sig);
 
 int64_t march_oidc_rs256_verify(march_value modulus, march_value input,
                                 march_value signature) {
@@ -18,6 +41,14 @@ int64_t march_oidc_rs256_verify(march_value modulus, march_value input,
         return 0;
     }
 
+    sigset_t saved;
+    hold_signals(&saved);
+    int64_t valid = verify(n_bytes, message, sig);
+    restore_signals(&saved);
+    return valid;
+}
+
+static int64_t verify(march_slice n_bytes, march_slice message, march_slice sig) {
     /* Keep a failed verification from leaving errors for later OpenSSL
        operations on the same scheduler thread. */
     int marked = ERR_set_mark();

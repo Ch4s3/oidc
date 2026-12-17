@@ -264,7 +264,10 @@ mod Oidc.Keys do
     match fetch_keys(state, started) do
     Some(keys) -> do
       -- Keys first, outcome second: a request that sees the success must also find the keys. A
-      -- refresher that overran stays out, so late results cannot push a later attempt's keys out.
+      -- refresher that overran stays out, so late results are very unlikely to push a later
+      -- attempt's keys out. Not impossible: the look and the push are separate steps, and a later
+      -- attempt can publish between them. Even then it takes several late entries to evict those
+      -- keys, because the ring keeps `published_kept()` entries and the highest attempt wins.
       let overtaken =
         match published(state) do
         Some((newest, _, _)) -> newest > attempt
@@ -302,7 +305,8 @@ mod Oidc.Keys do
             pause_ms(state, smaller(poll_ms(), smaller(started, began) + limit - now))
             obtain(state, seen, began)
           else
-            None
+            -- Out of time, but keys may have arrived since the first look.
+            usable(state, seen)
           end
         else
           if now < started + state.settings.cooldown_s * 1000 do
@@ -320,12 +324,13 @@ mod Oidc.Keys do
   end
 
   -- A request that has already waited the refresh limit does not start a refresh as well, so no
-  -- caller waits much more than one limit in total.
+  -- caller waits much more than one limit in total. It still takes keys that arrived since its
+  -- first look.
   pfn claim_in_time(state, seen : Int, began : Int, attempt : Int, now : Int) : Option((Int, String)) do
     if now < began + Oidc.Bounds.refresh_limit_ms() do
       claim(state, seen, began, attempt)
     else
-      None
+      usable(state, seen)
     end
   end
 
