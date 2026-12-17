@@ -1,0 +1,467 @@
+-- The signing-key cache, one request at a time. Nothing here sleeps or reads a real clock.
+mod KeysTest do
+
+  needs IO.Foreign
+  needs IO.Mut
+  needs IO.Spawn
+
+  pfn jwks() : String do
+    "/jwks"
+  end
+
+  pfn pinned(issuer : String, path : String) : Oidc.Source.Source do
+    match Oidc.Source.pinned(issuer, "https://keys.example" ++ path) do
+    Ok(source) -> source
+    Err(_) -> panic("the test source is invalid")
+    end
+  end
+
+  pfn github() : Oidc.Source.Source do
+    pinned(Oidc.issuer(), jwks())
+  end
+
+  pfn discovered() : Oidc.Source.Source do
+    match Oidc.Source.discovered("https://id.example") do
+    Ok(source) -> source
+    Err(_) -> panic("the test source is invalid")
+    end
+  end
+
+  pfn metadata_path() : String do
+    "/.well-known/openid-configuration"
+  end
+
+  pfn metadata(issuer : String) : String do
+    "{\"issuer\":\"" ++
+    issuer ++
+    "\",\"jwks_uri\":\"https://keys.example/jwks\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}"
+  end
+
+  pfn open(name : String, source : Oidc.Source.Source, effects : Oidc.Keys.Effects) do
+    match Oidc.Keys.open_with(name, source, Oidc.Keys.defaults(), effects) do
+    Ok(cache) -> cache
+    Err(_) -> panic("the cache did not open")
+    end
+  end
+
+  pfn serve(provider : FakeProvider.Provider, path : String, body : String) : () do
+    FakeProvider.set_reply(provider, path, { status: 200, body: body })
+  end
+
+  pfn outcome(result) : String do
+    match result do
+    Ok(_) -> "ok"
+    Err(Denied) -> "denied"
+    Err(Unavailable) -> "unavailable"
+    end
+  end
+
+  pfn check(cache, token : String) : String do
+    outcome(Oidc.Keys.check(cache, token, OidcFixtures.audience()))
+  end
+
+  pfn check_a(cache) : String do
+    check(cache, OidcFixtures.token_a())
+  end
+
+  pfn check_b(cache) : String do
+    check(cache, OidcFixtures.token_b())
+  end
+
+  -- Any verifier works with `with_keys`. This one only looks for a key ID.
+  pfn find_kid(cache, kid : String) : String do
+    outcome(
+      Oidc.Keys.with_keys(
+        cache,
+        fn keys -> if String.contains(keys, "\"kid\":\"" ++ kid ++ "\"") do Ok(()) else Err(UnknownKey) end
+      )
+    )
+  end
+
+  pfn table(name : String) : Vault(List(Oidc.Keys.Event)) do
+    Authority.must(Vault.open(name))
+  end
+
+  pfn stored_keys(name : String, part : String) : List(String) do
+    List.filter(Vault.keys(table(name)), fn key -> String.contains(key, part))
+  end
+
+  -- Vault frees attempt records after an hour of real time. Tests cannot wait, so they delete them.
+  pfn forget_attempts(name : String) : () do
+    List.each(
+      stored_keys(name, ":attempt:"),
+      fn key -> Vault.drop(table(name), key)
+    )
+  end
+
+  -- The time each fetch of a discovery refresh is allowed, when every fetch takes `cost_ms`.
+  pfn allowed_times(name : String, cost_ms : Int) : List(Int) do
+    let provider = FakeProvider.new(name)
+    serve(provider, metadata_path(), metadata("https://id.example"))
+    serve(provider, jwks(), OidcFixtures.keys_a())
+    let allowed : Vault(List(Int)) = Authority.must(Vault.new(name ++ ".allowed"))
+    let real = FakeProvider.effects(provider)
+    let slow_get =
+      fn request ->
+        match request do
+        (_, ms) -> do
+          Vault.push_capped(allowed, "ms", ms, 0)
+          FakeProvider.advance_ms(provider, cost_ms)
+          real.get(request)
+        end
+        end
+    let cache = open("cache." ++ name, discovered(), { real with get: slow_get })
+    let _ = find_kid(cache, "key-a")
+    Vault.get_or(allowed, "ms", [])
+  end
+
+  describe "a cached key set" do
+    test "a cold cache fetches once and then serves from memory" do
+      let provider = FakeProvider.new("cold")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.cold", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 1
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 1
+    end
+    test "a malformed token never reaches the provider" do
+      let provider = FakeProvider.new("malformed")
+      let cache = open("cache.malformed", github(), FakeProvider.effects(provider))
+      assert check(cache, "not-a-token") == "denied"
+      assert FakeProvider.fetches(provider) == 0
+    end
+    test "a cache for another issuer denies without a fetch" do
+      let provider = FakeProvider.new("profile")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache =
+        open(
+          "cache.profile",
+          pinned("https://id.example", jwks()),
+          FakeProvider.effects(provider)
+        )
+      assert check_a(cache) == "denied"
+      assert FakeProvider.fetches(provider) == 0
+    end
+    test "a rejected token is denied without a refresh" do
+      let provider = FakeProvider.new("rejected")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.rejected", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 30000)
+      assert outcome(Oidc.Keys.check(cache, OidcFixtures.token_a(), "https://other.example")) == "denied"
+      assert FakeProvider.fetches(provider) == 1
+    end
+    test "keys serve until one tick before the lifetime" do
+      let provider = FakeProvider.new("lifetime")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.lifetime", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.fail(provider, jwks())
+      FakeProvider.advance_ms(provider, 899999)
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 1
+      FakeProvider.advance_ms(provider, 1)
+      assert check_a(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 2
+    end
+  end
+
+  describe "an unknown key" do
+    test "rotation fetches the new key and retries" do
+      let provider = FakeProvider.new("rotation")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.rotation", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 30000)
+      serve(provider, jwks(), OidcFixtures.keys_ab())
+      assert check_b(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "a key still missing after a refresh is denied" do
+      let provider = FakeProvider.new("missing")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.missing", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 30000)
+      assert check_b(cache) == "denied"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "a key missing from a cold fetch is denied without a second fetch" do
+      let provider = FakeProvider.new("missing-cold")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.missing-cold", github(), FakeProvider.effects(provider))
+      assert check_b(cache) == "denied"
+      assert FakeProvider.fetches(provider) == 1
+    end
+    test "no refresh starts until the cooldown ends" do
+      let provider = FakeProvider.new("cooldown")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.cooldown", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      serve(provider, jwks(), OidcFixtures.keys_ab())
+      FakeProvider.advance_ms(provider, 29999)
+      assert check_b(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 1
+      FakeProvider.advance_ms(provider, 1)
+      assert check_b(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+  end
+
+  describe "a provider that fails" do
+    test "valid keys keep serving through an outage" do
+      let provider = FakeProvider.new("outage")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.outage", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 30000)
+      FakeProvider.fail(provider, jwks())
+      assert check_b(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 2
+      assert check_a(cache) == "ok"
+    end
+    test "a cold outage is retried only after the cooldown" do
+      let provider = FakeProvider.new("cold-outage")
+      let cache = open("cache.cold-outage", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "unavailable"
+      FakeProvider.advance_ms(provider, 29999)
+      assert check_a(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 1
+      FakeProvider.advance_ms(provider, 1)
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      assert check_a(cache) == "ok"
+    end
+    test "documents that verification could not use never replace good keys" do
+      let provider = FakeProvider.new("bad-documents")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.bad-documents", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      let bad = [
+        (200, OidcFixtures.keys_empty()),
+        (200, OidcFixtures.keys_33()),
+        (200, OidcFixtures.keys_duplicate()),
+        (302, OidcFixtures.keys_ab()),
+        (500, OidcFixtures.keys_ab())
+      ]
+      let results = List.map(bad, fn reply ->
+        match reply do
+        (status, body) -> do
+          FakeProvider.advance_ms(provider, 30000)
+          FakeProvider.set_reply(provider, jwks(), { status: status, body: body })
+          (check_b(cache), check_a(cache))
+        end
+        end
+      )
+      assert List.length(results) == 5
+      assert List.all(results, fn seen -> seen == ("unavailable", "ok"))
+      assert FakeProvider.fetches(provider) == 6
+    end
+    test "an attempt that never finishes is waited on, then cleared by the cooldown" do
+      let provider = FakeProvider.new("dead")
+      let real = FakeProvider.effects(provider)
+      let store = table("cache.dead")
+      let saved : Vault(List(Oidc.Keys.Event)) = Authority.must(Vault.new("dead.saved"))
+      -- Saves the attempt record while it still says running, as a winner that died would leave it.
+      let saving_get = fn request ->
+        let _ = List.each(stored_keys("cache.dead", ":attempt:"), fn key -> Vault.set(saved, key, Vault.get_or(store, key, Nil)))
+        real.get(request)
+      let dying = open("cache.dead", github(), { real with get: saving_get })
+      assert check_a(dying) == "unavailable"
+      List.each(Vault.keys(saved), fn key -> Vault.set(store, key, Vault.get_or(saved, key, Nil)))
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.dead", github(), real)
+      -- This request waits on the dead attempt. Its pauses move the clock to exactly the limit.
+      assert check_a(cache) == "unavailable"
+      let waited = real.monotonic_ms()
+      assert waited == 10000
+      FakeProvider.advance_ms(provider, 19999)
+      assert check_a(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 1
+      FakeProvider.advance_ms(provider, 1)
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+  end
+
+  describe "isolation" do
+    test "two issuers in one table share neither failures nor keys" do
+      let provider = FakeProvider.new("issuers")
+      serve(provider, "/two", OidcFixtures.keys_a())
+      let effects = FakeProvider.effects(provider)
+      let one = open("cache.issuers", pinned("https://one.example", "/one"), effects)
+      let two = open("cache.issuers", pinned("https://two.example", "/two"), effects)
+      assert find_kid(one, "key-a") == "unavailable"
+      assert find_kid(two, "key-a") == "ok"
+      assert find_kid(one, "key-a") == "unavailable"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "one issuer with two key URLs fetches each" do
+      let provider = FakeProvider.new("sources")
+      serve(provider, "/one", OidcFixtures.keys_a())
+      serve(provider, "/two", OidcFixtures.keys_b())
+      let effects = FakeProvider.effects(provider)
+      let one = open("cache.sources", pinned("https://id.example", "/one"), effects)
+      let two = open("cache.sources", pinned("https://id.example", "/two"), effects)
+      assert find_kid(one, "key-a") == "ok"
+      assert find_kid(two, "key-b") == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "two cache names fetch separately" do
+      let provider = FakeProvider.new("names")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let effects = FakeProvider.effects(provider)
+      assert check_a(open("cache.names.one", github(), effects)) == "ok"
+      assert check_a(open("cache.names.two", github(), effects)) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+  end
+
+  describe "opening a cache" do
+    test "settings out of range or different from the recorded ones are refused" do
+      let effects = FakeProvider.effects(FakeProvider.new("settings"))
+      let try_open =
+        fn (lifetime, cooldown) ->
+          match Oidc.Keys.open_with(
+            "cache.settings",
+            github(),
+            { lifetime_s: lifetime, cooldown_s: cooldown },
+            effects
+          ) do
+          Ok(_) -> "opened"
+          Err(InvalidSettings) -> "invalid"
+          Err(StoreUnavailable) -> "no store"
+          end
+      assert try_open(60, 60) == "invalid"
+      assert try_open(900, 9) == "invalid"
+      assert try_open(900, 30) == "opened"
+      assert try_open(901, 30) == "invalid"
+      assert try_open(900, 31) == "invalid"
+      assert try_open(900, 30) == "opened"
+    end
+    test "reopening with the same settings shares the keys" do
+      let provider = FakeProvider.new("reopen")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let effects = FakeProvider.effects(provider)
+      assert check_a(open("cache.reopen", github(), effects)) == "ok"
+      assert check_a(open("cache.reopen", github(), effects)) == "ok"
+      assert FakeProvider.fetches(provider) == 1
+    end
+    test "keys outlive the task that opened the cache" do
+      let provider = FakeProvider.new("tasks")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let request =
+        fn () -> check_a(open("cache.tasks", github(), FakeProvider.effects(provider)))
+      assert Result.unwrap_or(Task.await(Authority.must(Task.async(request))), "died") == "ok"
+      assert Result.unwrap_or(Task.await(Authority.must(Task.async(request))), "died") == "ok"
+      assert FakeProvider.fetches(provider) == 1
+    end
+    test "a table already in use for something else is refused" do
+      let taken : Vault(Int) = Authority.must(Vault.new("cache.taken"))
+      Vault.set(taken, "n", 1)
+      let effects = FakeProvider.effects(FakeProvider.new("taken"))
+      match Oidc.Keys.open_with(
+        "cache.taken",
+        github(),
+        Oidc.Keys.defaults(),
+        effects
+      ) do
+      Err(StoreUnavailable) -> ()
+      _ -> assert false
+      end
+    end
+    test "a table closed under an open cache leaves requests unjudged" do
+      let provider = FakeProvider.new("closed")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.closed", github(), FakeProvider.effects(provider))
+      Vault.close(table("cache.closed"))
+      assert check_a(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 0
+      assert FakeProvider.fetches(provider) == 0
+    end
+  end
+
+  describe "discovery" do
+    test "metadata leads to the keys" do
+      let provider = FakeProvider.new("discovery")
+      serve(provider, metadata_path(), metadata("https://id.example"))
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.discovery", discovered(), FakeProvider.effects(provider))
+      assert find_kid(cache, "key-a") == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "bad metadata stops before the second fetch" do
+      let provider = FakeProvider.new("bad-metadata")
+      serve(provider, metadata_path(), metadata("https://other.example"))
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.bad-metadata", discovered(), FakeProvider.effects(provider))
+      assert find_kid(cache, "key-a") == "unavailable"
+      assert FakeProvider.fetches(provider) == 1
+    end
+    test "both fetches share one refresh limit" do
+      assert allowed_times("limits.fast", 0) == [5000, 5000]
+      assert allowed_times("limits.slow", 6000) == [5000, 4000]
+      assert allowed_times("limits.last", 9999) == [5000, 1]
+      assert allowed_times("limits.over", 10000) == [5000]
+    end
+  end
+
+  describe "time" do
+    test "a clock that cannot be used leaves the token unjudged" do
+      let provider = FakeProvider.new("clock")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.clock", github(), FakeProvider.effects(provider))
+      FakeProvider.set_wall(provider, None)
+      assert check_a(cache) == "unavailable"
+      FakeProvider.set_wall(provider, Some(-1))
+      assert check_a(cache) == "unavailable"
+      FakeProvider.set_wall(provider, Some(4102444801))
+      assert check_a(cache) == "unavailable"
+      -- The last time at which a token can be judged. This one expired long before.
+      FakeProvider.set_wall(provider, Some(4102444800))
+      assert check_a(cache) == "denied"
+    end
+    test "a token that expires during the fetch is denied" do
+      let provider = FakeProvider.new("slow-fetch")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let real = FakeProvider.effects(provider)
+      let slow_get = fn request ->
+        let _ = FakeProvider.set_wall(provider, Some(OidcFixtures.now() + 3600))
+        real.get(request)
+      let cache = open("cache.slow-fetch", github(), { real with get: slow_get })
+      assert check_a(cache) == "denied"
+      FakeProvider.set_wall(provider, Some(OidcFixtures.now()))
+      assert check_a(cache) == "ok"
+    end
+    test "a cache idle for longer than its attempt records refreshes again" do
+      let provider = FakeProvider.new("idle")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.idle", github(), FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 3600000)
+      forget_attempts("cache.idle")
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "an old hint cannot restart the numbering below the published keys" do
+      let provider = FakeProvider.new("old-hint")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.old-hint", github(), FakeProvider.effects(provider))
+      let store = table("cache.old-hint")
+      assert check_a(cache) == "ok"
+      let hints = List.map(stored_keys("cache.old-hint", ":latest"), fn key -> (key, Vault.get_or(store, key, Nil)))
+      assert List.length(hints) == 1
+      FakeProvider.advance_ms(provider, 900000)
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 900000)
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 3600000)
+      forget_attempts("cache.old-hint")
+      -- What a request that stalled just after its claim would write now.
+      List.each(hints, fn hint -> match hint do (key, value) -> Vault.set(store, key, value) end)
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 4
+    end
+  end
+
+end

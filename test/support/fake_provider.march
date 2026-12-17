@@ -1,0 +1,64 @@
+-- A key provider and its clocks, moved only by the test. The clock and the fetch count use atomic
+-- increments, so one provider can serve concurrent requests.
+mod FakeProvider do
+
+  needs IO.Foreign
+  needs IO.Mut
+
+  -- `numbers` holds both clocks and the fetch count. `replies` is keyed by URL path.
+  type Provider = { numbers : Vault(Int), replies : Vault(Oidc.Keys.Reply) }
+
+  doc """A provider that fails every fetch, with the monotonic clock at 0 and the wall clock at the fixtures' time."""
+  fn new(name : String) : Provider do
+    let numbers : Vault(Int) = Authority.must(Vault.new(name ++ ".numbers"))
+    let replies : Vault(Oidc.Keys.Reply) = Authority.must(Vault.new(name ++ ".replies"))
+    Vault.set(numbers, "wall", OidcFixtures.now())
+    { numbers: numbers, replies: replies }
+  end
+
+  fn set_reply(provider : Provider, path : String, reply : Oidc.Keys.Reply) : () do
+    Vault.set(provider.replies, path, reply)
+  end
+
+  fn fail(provider : Provider, path : String) : () do
+    Vault.drop(provider.replies, path)
+  end
+
+  fn advance_ms(provider : Provider, n : Int) : () do
+    let _ = Vault.incr(provider.numbers, "monotonic", n)
+    ()
+  end
+
+  doc """Set the wall clock, or make it refuse."""
+  fn set_wall(provider : Provider, time : Option(Int)) : () do
+    match time do
+    Some(seconds) -> Vault.set(provider.numbers, "wall", seconds)
+    None -> Vault.drop(provider.numbers, "wall")
+    end
+  end
+
+  fn fetches(provider : Provider) : Int do
+    Vault.get_or(provider.numbers, "fetches", 0)
+  end
+
+  pfn answer(provider : Provider, url : Oidc.Source.Url) : Result(Oidc.Keys.Reply, String) do
+    let _ = Vault.incr(provider.numbers, "fetches", 1)
+    match Vault.get(provider.replies, url.path) do
+    Some(reply) -> Ok(reply)
+    None -> Err("the provider is down")
+    end
+  end
+
+  doc """The outside effects to open a cache with."""
+  fn effects(provider : Provider) : Oidc.Keys.Effects do
+    {
+      get: fn request -> match request do
+      (url, _) -> answer(provider, url)
+      end,
+      wall_s: fn () -> Vault.get(provider.numbers, "wall"),
+      monotonic_ms: fn () -> Vault.get_or(provider.numbers, "monotonic", 0),
+      pause_ms: fn n -> advance_ms(provider, n)
+    }
+  end
+
+end

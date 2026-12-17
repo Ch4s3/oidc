@@ -1,0 +1,388 @@
+-- Signing keys for one configured issuer, cached in memory and refreshed on demand. Many requests
+-- share one cache, so every step below must hold while others run at the same time. The only
+-- writes that can race are Vault's atomic ones: `put_new`, `put_new_ttl` and `push_capped`.
+mod Oidc.Keys do
+
+  needs IO.Foreign
+  needs IO.Mut
+
+  -- How long fetched keys are used, and the shortest time between two refreshes.
+  type Settings = { lifetime_s : Int, cooldown_s : Int }
+
+  type ConfigError = InvalidSettings | StoreUnavailable
+
+  -- Denied: the token was examined and rejected. Unavailable: no decision was possible, so the
+  -- caller may retry.
+  type Failure = Denied | Unavailable
+
+  type Reply = { status : Int, body : String }
+
+  -- Everything the cache does outside the process. `get` takes the address and the time allowed in
+  -- milliseconds. `wall_s` is None when the clock is refused. Token times use the wall clock;
+  -- lifetimes, cooldowns and limits use the monotonic one.
+  type Effects = {
+    get : (Oidc.Source.Url, Int) -> Result(Reply, String),
+    wall_s : () -> Option(Int),
+    monotonic_ms : () -> Int,
+    pause_ms : Int -> ()
+  }
+
+  -- One table holds every kind of record, because a Vault has a single element type.
+  --   Configured(lifetime_s, cooldown_s)
+  --   Attempt(started_ms, outcome), with the outcomes below
+  --   Published(attempt, started_ms, key set)
+  --   Latest(attempt), a hint that may be behind the truth
+  opaque type Event =
+    Configured(Int, Int)
+    | Attempt(Int, Int)
+    | Published(Int, Int, String)
+    | Latest(Int)
+
+  -- `prefix` starts the keys of this source's records in the shared table.
+  ptype State = {
+    table : Vault(List(Event)),
+    prefix : String,
+    source : Oidc.Source.Source,
+    settings : Settings,
+    effects : Effects
+  }
+
+  opaque type Cache = Cache(State)
+
+  -- What a verifier says about a token and a key set. Unjudged means it could not look.
+  ptype Verdict(a) = Passed(a) | Refused | NoSuchKey | Unjudged
+
+  pfn running() : Int do
+    0
+  end
+
+  pfn succeeded() : Int do
+    1
+  end
+
+  pfn failed() : Int do
+    2
+  end
+
+  pfn fetch_limit_ms() : Int do
+    5000
+  end
+
+  pfn poll_ms() : Int do
+    25
+  end
+
+  -- Frees memory only. Far longer than any cooldown, so a missing record is a finished one.
+  pfn attempt_ttl_s() : Int do
+    3600
+  end
+
+  -- More than enough for attempts that overlap because one overran.
+  pfn published_kept() : Int do
+    4
+  end
+
+  pfn smaller(a : Int, b : Int) : Int do
+    if a < b do a else b end
+  end
+
+  -- Every effect is called through these. In compiled code, March v0.10.0 and cb87e37 underflow a
+  -- reference count when the result of a record field's function is used inside a larger
+  -- expression without a `let` first.
+  pfn now_ms(state) : Int do
+    let now = state.effects.monotonic_ms()
+    now
+  end
+
+  pfn wall_s(state) : Option(Int) do
+    let now = state.effects.wall_s()
+    now
+  end
+
+  pfn get(state, url : Oidc.Source.Url, allowed_ms : Int) : Result(Reply, String) do
+    let reply = state.effects.get((url, allowed_ms))
+    reply
+  end
+
+  pfn pause_ms(state, n : Int) : () do
+    let done = state.effects.pause_ms(n)
+    done
+  end
+
+  doc """Keys live for 15 minutes, with at least 30 seconds between refreshes."""
+  fn defaults() : Settings do
+    { lifetime_s: 900, cooldown_s: 30 }
+  end
+
+  -- The first opener records the settings. Later ones must agree with them.
+  pfn agrees(table : Vault(List(Event)), key : String, settings : Settings) : Bool do
+    if Vault.put_new(table, key, [Configured(settings.lifetime_s, settings.cooldown_s)]) do
+      true
+    else
+      match Vault.get(table, key) do
+      Some(Cons(Configured(lifetime, cooldown), Nil)) -> lifetime == settings.lifetime_s && cooldown == settings.cooldown_s
+      _ -> false
+      end
+    end
+  end
+
+  doc """Open a cache with replacement effects; a testing aid. `name` is used unchanged as the Vault table's name, so a program can grant exactly that table. Opening the same name and source again shares the keys, and must use the same settings."""
+  fn open_with(name : String, source : Oidc.Source.Source, settings : Settings, effects : (Effects needs c)) : Result((Cache needs c), ConfigError) do
+    if Oidc.Bounds.valid_cache(settings.lifetime_s, settings.cooldown_s) do
+      match Vault.open(name) do
+      Err(_) -> Err(StoreUnavailable)
+      Ok(table) -> do
+        let prefix = Crypto.sha256(Oidc.Source.identity(source))
+        if agrees(table, prefix ++ ":settings", settings) do
+          Ok(
+            Cache(
+              {
+                table: table,
+                prefix: prefix,
+                source: source,
+                settings: settings,
+                effects: effects
+              }
+            )
+          )
+        else
+          Err(InvalidSettings)
+        end
+      end
+      end
+    else
+      Err(InvalidSettings)
+    end
+  end
+
+  pfn attempt_key(state, attempt : Int) : String do
+    state.prefix ++ ":attempt:" ++ String.from_int(attempt)
+  end
+
+  -- The keys from the highest attempt, whatever order the results arrived in.
+  pfn published(state) : Option((Int, Int, String)) do
+    List.fold_left(Vault.get_or(state.table, state.prefix ++ ":keys", []), None, fn (best, event) ->
+      match (event, best) do
+      (Published(attempt, _, _), Some((other, _, _))) when attempt <= other -> best
+      (Published(attempt, started, keys), _) -> Some((attempt, started, keys))
+      _ -> best
+      end
+    )
+  end
+
+  -- Keys within their lifetime from an attempt after `seen`, with their attempt number. Age counts
+  -- from the start of the fetch, so keys are never used for longer than the lifetime.
+  pfn usable(state, seen : Int) : Option((Int, String)) do
+    match published(state) do
+    Some((attempt, started, keys)) -> do
+      if attempt > seen && now_ms(state) < started + state.settings.lifetime_s * 1000 do
+        Some((attempt, keys))
+      else
+        None
+      end
+    end
+    None -> None
+    end
+  end
+
+  pfn attempt_record(state, attempt : Int) : Option((Int, Int)) do
+    match Vault.get(state.table, attempt_key(state, attempt)) do
+    Some(Cons(Attempt(started, outcome), Nil)) -> Some((started, outcome))
+    _ -> None
+    end
+  end
+
+  pfn last_from(state, attempt : Int) : Int do
+    match attempt_record(state, attempt + 1) do
+    Some(_) -> last_from(state, attempt + 1)
+    None -> attempt
+    end
+  end
+
+  -- The number of the latest attempt, or 0. A request that stalls after its claim can write an old
+  -- hint, so the published keys also set a floor: numbering that restarted below them would hide
+  -- every later result.
+  pfn latest_attempt(state) : Int do
+    let hint =
+      match Vault.get(state.table, state.prefix ++ ":latest") do
+      Some(Cons(Latest(attempt), Nil)) -> attempt
+      _ -> 0
+      end
+    let floor =
+      match published(state) do
+      Some((attempt, _, _)) -> attempt
+      None -> 0
+      end
+    last_from(state, if hint > floor do hint else floor end)
+  end
+
+  -- One request within the refresh that began at `started`. Only a 200 has a usable body.
+  pfn fetch(state, url : Oidc.Source.Url, started : Int) : Option(String) do
+    let left = started + Oidc.Bounds.refresh_limit_ms() - now_ms(state)
+    if left <= 0 do
+      None
+    else
+      match get(state, url, smaller(left, fetch_limit_ms())) do
+      Ok(reply) -> if reply.status == 200 do Some(reply.body) else None end
+      Err(_) -> None
+      end
+    end
+  end
+
+  pfn fetch_keys(state, started : Int) : Option(String) do
+    let first = fetch(state, Oidc.Source.first_url(state.source), started)
+    let document =
+      if Oidc.Source.is_pinned(state.source) do
+        first
+      else
+        match Option.flat_map(
+          first,
+          fn metadata -> Oidc.Source.keys_url(state.source, metadata)
+        ) do
+        Some(url) -> fetch(state, url, started)
+        None -> None
+        end
+      end
+    Option.filter(document, fn keys -> Oidc.usable_key_set(keys))
+  end
+
+  pfn record_outcome(state, attempt : Int, started : Int, outcome : Int) : () do
+    Vault.set_ttl(
+      state.table,
+      attempt_key(state, attempt),
+      [Attempt(started, outcome)],
+      attempt_ttl_s()
+    )
+  end
+
+  -- Runs only in the request that claimed `attempt`. A fetcher error is recorded as a failure. If
+  -- the fetcher panics, the attempt never finishes, and the cooldown rule handles it.
+  pfn refresh(state, seen : Int, attempt : Int, started : Int) : Option((Int, String)) do
+    Vault.set(state.table, state.prefix ++ ":latest", [Latest(attempt)])
+    match fetch_keys(state, started) do
+    Some(keys) -> do
+      -- Keys first, outcome second: a request that sees the success must also find the keys.
+      Vault.push_capped(state.table, state.prefix ++ ":keys", Published(attempt, started, keys), published_kept())
+      record_outcome(state, attempt, started, succeeded())
+      -- Read back rather than return `keys`: if this refresh overran, a later one may have won.
+      usable(state, seen)
+    end
+    None -> do
+      record_outcome(state, attempt, started, failed())
+      None
+    end
+    end
+  end
+
+  -- Keys from an attempt after `seen`: found, waited for, or fetched. `began` is when this request
+  -- first asked; it never waits past the refresh limit from then.
+  pfn obtain(state, seen : Int, began : Int) : Option((Int, String)) do
+    match usable(state, seen) do
+    Some(found) -> Some(found)
+    None -> do
+      let limit = Oidc.Bounds.refresh_limit_ms()
+      let attempt = latest_attempt(state)
+      let now = now_ms(state)
+      match attempt_record(state, attempt) do
+      Some((started, outcome)) -> do
+        if outcome == running() && now < started + limit do
+          if now < began + limit do
+            pause_ms(state, smaller(poll_ms(), smaller(started, began) + limit - now))
+            obtain(state, seen, began)
+          else
+            None
+          end
+        else
+          if now < started + state.settings.cooldown_s * 1000 do
+            -- The attempt may have published and finished since the first look.
+            usable(state, seen)
+          else
+            claim(state, seen, began, attempt + 1)
+          end
+        end
+      end
+      None -> claim(state, seen, began, attempt + 1)
+      end
+    end
+    end
+  end
+
+  -- Exactly one request wins each attempt number. The others look again and wait for the winner.
+  -- A loser that cannot read the winner's record has a table that was closed, and would spin.
+  pfn claim(state, seen : Int, began : Int, attempt : Int) : Option((Int, String)) do
+    let started = now_ms(state)
+    if Vault.put_new_ttl(state.table, attempt_key(state, attempt), [Attempt(started, running())], attempt_ttl_s()) do
+      refresh(state, seen, attempt, started)
+    else
+      if Option.is_some(attempt_record(state, attempt)) do
+        obtain(state, seen, began)
+      else
+        None
+      end
+    end
+  end
+
+  pfn settle(verdict) do
+    match verdict do
+    Passed(value) -> Ok(value)
+    Unjudged -> Err(Failure.Unavailable)
+    _ -> Err(Denied)
+    end
+  end
+
+  pfn judge_fresh(state, seen : Int, verify) do
+    match obtain(state, seen, now_ms(state)) do
+    Some((_, keys)) -> settle(verify(keys))
+    None -> Err(Failure.Unavailable)
+    end
+  end
+
+  -- Only a missing key in keys that were already cached is worth a refresh.
+  pfn judge(state, verify) do
+    match usable(state, 0) do
+    Some((attempt, keys)) -> do
+      match verify(keys) do
+      NoSuchKey -> judge_fresh(state, attempt, verify)
+      verdict -> settle(verdict)
+      end
+    end
+    None -> judge_fresh(state, 0, verify)
+    end
+  end
+
+  pfn verdict_of(result) do
+    match result do
+    Ok(value) -> Passed(value)
+    Err(UnknownKey) -> NoSuchKey
+    Err(Invalid) -> Refused
+    end
+  end
+
+  doc """Run `verify` with the current key set. If it reports `UnknownKey` for keys that were already cached, the keys are refreshed and it runs once more, so it must be safe to run twice."""
+  fn with_keys(cache : (Cache needs c), verify : String -> Result(a, Oidc.Error) needs d) : Result(a, Failure) needs c, d do
+    match cache do
+    Cache(state) -> judge(state, fn keys -> verdict_of(verify(keys)))
+    end
+  end
+
+  doc """Verify a GitHub Actions token. A malformed token, or a cache for another issuer, is denied without a fetch."""
+  fn check(cache : Cache needs c, token : String, audience : String) : Result(Oidc.VerifiedClaims, Failure) needs c do
+    match (cache, Oidc.parse(token)) do
+    (_, Err(_)) -> Err(Denied)
+    (Cache(state), Ok(assertion)) -> do
+      if Oidc.Source.issuer(state.source) == Oidc.issuer() do
+        judge(state, fn keys ->
+          -- Read at each verification, after any waiting, so the wait counts against the token.
+          match wall_s(state) do
+          Some(now) -> if Oidc.Bounds.valid_epoch(now) do verdict_of(Oidc.verify(assertion, keys, audience, now)) else Unjudged end
+          None -> Unjudged
+          end
+        )
+      else
+        Err(Denied)
+      end
+    end
+    end
+  end
+
+end

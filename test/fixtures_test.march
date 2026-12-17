@@ -2,6 +2,9 @@
 mod OidcFixturesTest do
 
   needs IO.Foreign
+  -- `forge test` builds all test files as one program and charges it to this file, the first.
+  needs IO.Mut
+  needs IO.Spawn
 
   pfn check(token : String, keys : String) do
     Oidc.check(token, keys, OidcFixtures.audience(), OidcFixtures.now())

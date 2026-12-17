@@ -70,6 +70,8 @@ mod KeySetTest do
       assert Oidc.Bounds.valid_cache(60, 59)
       assert Oidc.Bounds.valid_cache(60, 10)
       assert Oidc.Bounds.valid_cache(86400, 300)
+      assert Oidc.Bounds.valid_cache(86400, 10)
+      assert !Oidc.Bounds.valid_cache(60, 300)
       assert !Oidc.Bounds.valid_cache(60, 60)
       assert !Oidc.Bounds.valid_cache(59, 10)
       assert !Oidc.Bounds.valid_cache(86401, 30)
