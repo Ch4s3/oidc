@@ -107,12 +107,46 @@ mod KeysTest do
         (_, ms) -> do
           Vault.push_capped(allowed, "ms", ms, 0)
           FakeProvider.advance_ms(provider, cost_ms)
-          real.get(request)
+          let reply = real.get(request)
+          reply
         end
         end
     let cache = open("cache." ++ name, discovered(), { real with get: slow_get })
     let _ = find_kid(cache, "key-a")
     Vault.get_or(allowed, "ms", [])
+  end
+
+  -- Leaves attempt 1, started at the current time, recorded as running, as a winner that died
+  -- would leave it. The provider must be failing.
+  pfn leave_dead_attempt(name : String, provider : FakeProvider.Provider, settings : Oidc.Keys.Settings) : () do
+    let real = FakeProvider.effects(provider)
+    let store = table(name)
+    let saved : Vault(List(Oidc.Keys.Event)) = Authority.must(Vault.new(name ++ ".saved"))
+    let saving_get =
+      fn request ->
+        let _ =
+          List.each(
+            stored_keys(name, ":attempt:"),
+            fn key -> Vault.set(saved, key, Vault.get_or(store, key, []))
+          )
+        let reply = real.get(request)
+        reply
+    match Oidc.Keys.open_with(name, github(), settings, { real with get: saving_get }) do
+    Ok(dying) -> assert check_a(dying) == "unavailable"
+    Err(_) -> assert false
+    end
+    List.each(
+      Vault.keys(saved),
+      fn key -> Vault.set(store, key, Vault.get_or(saved, key, []))
+    )
+  end
+
+  -- During attempt 1's fetch, after its reply has arrived, time moves past the cooldown and a second
+  -- request publishes attempt 2. Attempt 1 then finishes late.
+  pfn interrupt(provider : FakeProvider.Provider, name : String) : () do
+    FakeProvider.advance_ms(provider, 30000)
+    serve(provider, jwks(), OidcFixtures.keys_ab())
+    assert check_b(open(name, github(), FakeProvider.effects(provider))) == "ok"
   end
 
   describe "a cached key set" do
@@ -260,15 +294,7 @@ mod KeysTest do
     test "an attempt that never finishes is waited on, then cleared by the cooldown" do
       let provider = FakeProvider.new("dead")
       let real = FakeProvider.effects(provider)
-      let store = table("cache.dead")
-      let saved : Vault(List(Oidc.Keys.Event)) = Authority.must(Vault.new("dead.saved"))
-      -- Saves the attempt record while it still says running, as a winner that died would leave it.
-      let saving_get = fn request ->
-        let _ = List.each(stored_keys("cache.dead", ":attempt:"), fn key -> Vault.set(saved, key, Vault.get_or(store, key, Nil)))
-        real.get(request)
-      let dying = open("cache.dead", github(), { real with get: saving_get })
-      assert check_a(dying) == "unavailable"
-      List.each(Vault.keys(saved), fn key -> Vault.set(store, key, Vault.get_or(saved, key, Nil)))
+      leave_dead_attempt("cache.dead", provider, Oidc.Keys.defaults())
       serve(provider, jwks(), OidcFixtures.keys_a())
       let cache = open("cache.dead", github(), real)
       -- This request waits on the dead attempt. Its pauses move the clock to exactly the limit.
@@ -281,6 +307,36 @@ mod KeysTest do
       FakeProvider.advance_ms(provider, 1)
       assert check_a(cache) == "ok"
       assert FakeProvider.fetches(provider) == 2
+    end
+    test "a request that waited its full 10 s does not start a refresh" do
+      let provider = FakeProvider.new("waited")
+      let settings = { lifetime_s: 60, cooldown_s: 10 }
+      leave_dead_attempt("cache.waited", provider, settings)
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = match Oidc.Keys.open_with("cache.waited", github(), settings, FakeProvider.effects(provider)) do
+      Ok(opened) -> opened
+      Err(_) -> panic("the cache did not open")
+      end
+      -- At 10,000 the dead attempt's cooldown is over too, but this request has used its 10 s.
+      assert check_a(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 1
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "a late refresher leaves a later attempt's keys alone" do
+      let provider = FakeProvider.new("late")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let real = FakeProvider.effects(provider)
+      let late_get = fn request ->
+        let reply = real.get(request)
+        let _ = interrupt(provider, "cache.late")
+        reply
+      let cache = open("cache.late", github(), { real with get: late_get })
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+      let ring = List.flat_map(stored_keys("cache.late", ":keys"), fn key -> Vault.get_or(table("cache.late"), key, Nil))
+      assert List.length(ring) == 1
+      assert check_b(cache) == "ok"
     end
   end
 
@@ -377,6 +433,7 @@ mod KeysTest do
       Vault.close(table("cache.closed"))
       assert check_a(cache) == "unavailable"
       assert FakeProvider.fetches(provider) == 0
+      assert check_a(cache) == "unavailable"
       assert FakeProvider.fetches(provider) == 0
     end
   end
@@ -427,7 +484,8 @@ mod KeysTest do
       let real = FakeProvider.effects(provider)
       let slow_get = fn request ->
         let _ = FakeProvider.set_wall(provider, Some(OidcFixtures.now() + 3600))
-        real.get(request)
+        let reply = real.get(request)
+        reply
       let cache = open("cache.slow-fetch", github(), { real with get: slow_get })
       assert check_a(cache) == "denied"
       FakeProvider.set_wall(provider, Some(OidcFixtures.now()))

@@ -1,6 +1,8 @@
 -- Signing keys for one configured issuer, cached in memory and refreshed on demand. Many requests
--- share one cache, so every step below must hold while others run at the same time. The only
--- writes that can race are Vault's atomic ones: `put_new`, `put_new_ttl` and `push_capped`.
+-- share one cache, so every step below must hold while others run at the same time. Writes that
+-- can race use Vault's atomic `put_new`, `put_new_ttl` and `push_capped`. The one blind `set`, of
+-- the `:latest` hint, is safe to lose or reorder: the walk steps forward from it over attempts
+-- that exist, and never starts below the published keys.
 mod Oidc.Keys do
 
   needs IO.Foreign
@@ -261,8 +263,18 @@ mod Oidc.Keys do
     Vault.set(state.table, state.prefix ++ ":latest", [Latest(attempt)])
     match fetch_keys(state, started) do
     Some(keys) -> do
-      -- Keys first, outcome second: a request that sees the success must also find the keys.
-      Vault.push_capped(state.table, state.prefix ++ ":keys", Published(attempt, started, keys), published_kept())
+      -- Keys first, outcome second: a request that sees the success must also find the keys. A
+      -- refresher that overran stays out, so late results cannot push a later attempt's keys out.
+      let overtaken =
+        match published(state) do
+        Some((newest, _, _)) -> newest > attempt
+        None -> false
+        end
+      if !overtaken do
+        Vault.push_capped(state.table, state.prefix ++ ":keys", Published(attempt, started, keys), published_kept())
+      else
+        ()
+      end
       record_outcome(state, attempt, started, succeeded())
       -- Read back rather than return `keys`: if this refresh overran, a later one may have won.
       usable(state, seen)
@@ -297,13 +309,23 @@ mod Oidc.Keys do
             -- The attempt may have published and finished since the first look.
             usable(state, seen)
           else
-            claim(state, seen, began, attempt + 1)
+            claim_in_time(state, seen, began, attempt + 1, now)
           end
         end
       end
-      None -> claim(state, seen, began, attempt + 1)
+      None -> claim_in_time(state, seen, began, attempt + 1, now)
       end
     end
+    end
+  end
+
+  -- A request that has already waited the refresh limit does not start a refresh as well, so no
+  -- caller waits much more than one limit in total.
+  pfn claim_in_time(state, seen : Int, began : Int, attempt : Int, now : Int) : Option((Int, String)) do
+    if now < began + Oidc.Bounds.refresh_limit_ms() do
+      claim(state, seen, began, attempt)
+    else
+      None
     end
   end
 
