@@ -10,21 +10,21 @@ mod SourceTest do
     end
   end
 
-  pfn pinned_url(issuer : String, url : String) do
+  pfn pinned_url(issuer : String, url : String) : Option(Oidc.Source.Url) do
     match Oidc.Source.pinned(issuer, url) do
     Ok(source) -> Some(Oidc.Source.first_url(source))
     Err(_) -> None
     end
   end
 
-  pfn discovered_url(issuer : String) do
+  pfn discovered_url(issuer : String) : Option(Oidc.Source.Url) do
     match Oidc.Source.discovered(issuer) do
     Ok(source) -> Some(Oidc.Source.first_url(source))
     Err(_) -> None
     end
   end
 
-  pfn url_is(found, host : String, port : Int, path : String) : Bool do
+  pfn url_is(found : Option(Oidc.Source.Url), host : String, port : Int, path : String) : Bool do
     match found do
     Some(url) -> url.host == host && url.port == port && url.path == path
     None -> false
@@ -41,14 +41,20 @@ mod SourceTest do
   pfn identity_of(issuer : String, url : String) : String do
     match Oidc.Source.pinned(issuer, url) do
     Ok(source) -> Oidc.Source.identity(source)
-    Err(_) -> "refused"
+    Err(_) -> do
+      assert false
+      ""
+    end
     end
   end
 
-  pfn discovery() do
+  pfn discovery() : Oidc.Source.Source do
     match Oidc.Source.discovered("https://id.example") do
     Ok(source) -> source
-    Err(_) -> Oidc.Source.github()
+    Err(_) -> do
+      assert false
+      Oidc.Source.github()
+    end
     end
   end
 
@@ -70,7 +76,7 @@ mod SourceTest do
     )
   end
 
-  pfn keys_url_of(body : String) do
+  pfn keys_url_of(body : String) : Option(Oidc.Source.Url) do
     Oidc.Source.keys_url(discovery(), body)
   end
 
@@ -135,6 +141,40 @@ b""")
       assert refused_url("https://id.example:123456/k")
       assert refused_url("https://id.example:99999999999999999999/k")
     end
+    test "accept only DNS names as hosts" do
+      assert url_is(pinned_url("https://id.example", "https://localhost/k"), "localhost", 443, "/k")
+      assert url_is(pinned_url("https://id.example", "https://1.example/k"), "1.example", 443, "/k")
+      assert url_is(pinned_url("https://id.example", "https://a-b.example/k"), "a-b.example", 443, "/k")
+      assert refused_url("https://127.0.0.1/k")
+      assert refused_url("https://127.1/k")
+      assert refused_url("https://2130706433/k")
+      assert refused_url("https://0x7f000001/k")
+      assert refused_url("https://0X7F000001/k")
+      assert refused_url("https://example.0xff/k")
+      assert refused_url("https://example.0x/k")
+      assert refused_url("https://169.254.169.254/k")
+      assert refused_url("https://example.123/k")
+      assert refused_url("https://a.-b.example/k")
+      assert refused_url("https://a-.example/k")
+      assert refused_url("https://a.example.-/k")
+    end
+    test "limit labels to 63 bytes and a host to 253" do
+      let label = String.repeat("a", 63)
+      assert Option.is_some(pinned_url("https://id.example", "https://" ++ label ++ ".example/k"))
+      assert refused_url("https://" ++ label ++ "a.example/k")
+      let host = label ++ "." ++ label ++ "." ++ label ++ "." ++ String.repeat("a", 61)
+      assert String.byte_size(host) == 253
+      assert Option.is_some(pinned_url("https://id.example", "https://" ++ host ++ "/k"))
+      assert refused_url("https://" ++ host ++ "a/k")
+    end
+    test "refuse a path that starts with two slashes" do
+      assert refused_url("https://keys.example//k")
+      assert refused_url("https://keys.example//")
+      assert refused_url("https://keys.example:8443//k")
+      assert url_is(pinned_url("https://id.example", "https://keys.example/a//b"), "keys.example", 443, "/a//b")
+      assert url_is(pinned_url("https://id.example", "https://keys.example/k//"), "keys.example", 443, "/k//")
+      assert url_is(pinned_url("https://id.example", "https://keys.example?//x"), "keys.example", 443, "/?//x")
+    end
     test "limit a URL to 2048 bytes" do
       let at_limit = "https://keys.example/" ++ String.repeat("a", 2048 - 21)
       assert String.byte_size(at_limit) == 2048
@@ -190,6 +230,11 @@ b""")
       assert refused_issuer("https://id.example:0")
       assert refused_issuer("")
     end
+    test "refuse an issuer that would put two slashes at the start of the path" do
+      assert refused_issuer("https://id.example//")
+      assert refused_issuer("https://id.example///")
+      assert url_is(discovered_url("https://id.example/a//"), "id.example", 443, "/a//.well-known/openid-configuration")
+    end
     test "refuse an issuer whose metadata URL would be too long" do
       -- The metadata path adds "/.well-known/openid-configuration" (33 bytes) to the issuer.
       let at_limit = "https://id.example/" ++ String.repeat("a", 2048 - 19 - 33)
@@ -240,6 +285,13 @@ b""")
       assert refused_keys(metadata("https://id.example", "", "[\"RS256\"]"))
       assert refused_keys("{\"issuer\":\"https://id.example\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
       assert refused_keys("{\"issuer\":\"https://id.example\",\"jwks_uri\":5,\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+    end
+    test "must name a DNS host without a double slash" do
+      assert refused_keys(metadata("https://id.example", "https://127.0.0.1/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://169.254.169.254/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://2130706433/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://keys.example//jwks", "[\"RS256\"]"))
+      assert url_is(keys_url_of(metadata("https://id.example", "https://keys.example/a//jwks", "[\"RS256\"]")), "keys.example", 443, "/a//jwks")
     end
     test "must list RS256" do
       assert refused_keys(metadata("https://id.example", "https://keys.example/jwks", "[\"ES256\"]"))

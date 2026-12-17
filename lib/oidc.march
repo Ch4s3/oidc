@@ -6,9 +6,9 @@ mod Oidc do
 
   type Error = Invalid | UnknownKey
 
-  ptype Assertion = Assertion(String, String, Bytes, String)
+  opaque type Assertion = Assertion(String, String, Bytes, String)
 
-  ptype VerifiedClaims = VerifiedClaims(Json.JsonValue, Epoch)
+  opaque type VerifiedClaims = VerifiedClaims(Json.JsonValue, Epoch)
 
   doc """The configured GitHub Actions issuer. Only this issuer is accepted by this profile."""
   fn issuer() : String do
