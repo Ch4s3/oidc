@@ -1,0 +1,63 @@
+-- The generated fixtures must agree with the library's own limits, or later tasks test against a lie.
+mod OidcFixturesTest do
+
+  needs IO.Foreign
+
+  pfn check(token : String, keys : String) do
+    Oidc.check(token, keys, OidcFixtures.audience(), OidcFixtures.now())
+  end
+
+  describe "signed fixtures" do
+    test "each token verifies only with its own key" do
+      assert Result.is_ok(check(OidcFixtures.token_a(), OidcFixtures.keys_a()))
+      assert Result.is_ok(check(OidcFixtures.token_b(), OidcFixtures.keys_ab()))
+      match check(OidcFixtures.token_b(), OidcFixtures.keys_a()) do
+      Err(UnknownKey) -> ()
+      _ -> assert false
+      end
+      match check(OidcFixtures.token_a(), OidcFixtures.keys_b()) do
+      Err(UnknownKey) -> ()
+      _ -> assert false
+      end
+    end
+    test "a token's claims are the standard claims" do
+      match check(OidcFixtures.token_a(), OidcFixtures.keys_a()) do
+      Ok(claims) -> do
+        assert Oidc.text(claims, "repository") == Some("example/beacon")
+        assert Oidc.text(claims, "repository_id") == Some("12345")
+        assert Oidc.text(claims, "sha") == Some("0123456789abcdef0123456789abcdef01234567")
+        assert Oidc.expires_at(claims) == 1797440300
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "a variant verifies with key-a and carries its changed claim" do
+      match check(OidcFixtures.token("other_repository"), OidcFixtures.keys_a()) do
+      Ok(claims) -> do
+        assert Oidc.text(claims, "repository_id") == Some("12346")
+        assert Oidc.text(claims, "repository") == Some("example/beacon")
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "key sets that the library already decides" do
+      assert Result.is_ok(check(OidcFixtures.token_a(), OidcFixtures.keys_mixed()))
+      match check(OidcFixtures.token_a(), OidcFixtures.keys_empty()) do
+      Err(UnknownKey) -> ()
+      _ -> assert false
+      end
+    end
+    test "the oversized sets are rejected only for their shape" do
+      assert String.byte_size(OidcFixtures.keys_33()) < 65536
+      assert Result.is_err(check(OidcFixtures.token_a(), OidcFixtures.keys_33()))
+      assert Result.is_err(check(OidcFixtures.token_a(), OidcFixtures.keys_duplicate()))
+    end
+    test "every fixture is within the byte limits" do
+      assert String.byte_size(OidcFixtures.token_a()) <= Oidc.Bounds.max_assertion_size()
+      assert String.byte_size(OidcFixtures.token_b()) <= Oidc.Bounds.max_assertion_size()
+      assert String.byte_size(OidcFixtures.keys_ab()) < 65536
+      assert String.byte_size(OidcFixtures.keys_mixed()) < 65536
+    end
+  end
+
+end
