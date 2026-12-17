@@ -29,6 +29,13 @@ static void restore_signals(const sigset_t *saved) {
     pthread_sigmask(SIG_SETMASK, saved, NULL);
 }
 
+/* The mask above is not enough on its own: in a cold process, 32 concurrent verifications still
+   hung inside OpenSSL's rwlocks, with signal frames on threads that had masked them. The cause lies
+   in how the March runtime switches tasks and signals its threads, which this library cannot fix.
+   So the library's verifications also run one at a time, and never contend with each other on
+   OpenSSL's locks. Verification never parks, so holding a plain mutex across it is safe. */
+static pthread_mutex_t openssl_turn = PTHREAD_MUTEX_INITIALIZER;
+
 static int64_t verify(march_slice n_bytes, march_slice message, march_slice sig);
 
 int64_t march_oidc_rs256_verify(march_value modulus, march_value input,
@@ -43,7 +50,9 @@ int64_t march_oidc_rs256_verify(march_value modulus, march_value input,
 
     sigset_t saved;
     hold_signals(&saved);
+    pthread_mutex_lock(&openssl_turn);
     int64_t valid = verify(n_bytes, message, sig);
+    pthread_mutex_unlock(&openssl_turn);
     restore_signals(&saved);
     return valid;
 }
