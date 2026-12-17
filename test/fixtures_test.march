@@ -49,8 +49,14 @@ mod OidcFixturesTest do
     end
     test "the oversized sets are rejected only for their shape" do
       assert String.byte_size(OidcFixtures.keys_33()) < 65536
-      assert Result.is_err(check(OidcFixtures.token_a(), OidcFixtures.keys_33()))
-      assert Result.is_err(check(OidcFixtures.token_a(), OidcFixtures.keys_duplicate()))
+      match check(OidcFixtures.token_a(), OidcFixtures.keys_33()) do
+      Err(Invalid) -> ()
+      _ -> assert false
+      end
+      match check(OidcFixtures.token_a(), OidcFixtures.keys_duplicate()) do
+      Err(Invalid) -> ()
+      _ -> assert false
+      end
     end
     test "every fixture is within the byte limits" do
       assert String.byte_size(OidcFixtures.token_a()) <= Oidc.Bounds.max_assertion_size()

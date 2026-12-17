@@ -1,0 +1,87 @@
+-- One definition of a usable key set: verification and the key cache must accept the same documents.
+mod KeySetTest do
+
+  needs IO.Foreign
+
+  -- Trailing whitespace keeps a valid document valid while setting its exact size.
+  pfn padded(source : String, size : Int) : String do
+    source ++ String.repeat(" ", size - String.byte_size(source))
+  end
+
+  pfn check_with(keys : String) do
+    Oidc.check(
+      OidcFixtures.token_a(),
+      keys,
+      OidcFixtures.audience(),
+      OidcFixtures.now()
+    )
+  end
+
+  describe "usable key sets" do
+    test "sets that verification can use" do
+      assert Oidc.usable_key_set(OidcFixtures.keys_a())
+      assert Oidc.usable_key_set(OidcFixtures.keys_mixed())
+      assert Result.is_ok(check_with(OidcFixtures.keys_mixed()))
+    end
+    test "sets it cannot use" do
+      assert !Oidc.usable_key_set(OidcFixtures.keys_empty())
+      assert !Oidc.usable_key_set(OidcFixtures.keys_33())
+      assert !Oidc.usable_key_set(OidcFixtures.keys_duplicate())
+      assert !Oidc.usable_key_set("[]")
+    end
+    test "an empty set parses but verification still reports an unknown key" do
+      match Oidc.key_set(OidcFixtures.keys_empty()) do
+      Ok(Nil) -> ()
+      _ -> assert false
+      end
+      match check_with(OidcFixtures.keys_empty()) do
+      Err(UnknownKey) -> ()
+      _ -> assert false
+      end
+    end
+    test "the entry limit is 32" do
+      match Oidc.key_set(OidcFixtures.keys_33()) do
+      Err(Invalid) -> ()
+      _ -> assert false
+      end
+      match check_with(OidcFixtures.keys_33()) do
+      Err(Invalid) -> ()
+      _ -> assert false
+      end
+    end
+    test "the size limit is 65536 bytes" do
+      let at_limit = padded(OidcFixtures.keys_a(), 65536)
+      let over_limit = padded(OidcFixtures.keys_a(), 65537)
+      assert String.byte_size(at_limit) == 65536
+      assert String.byte_size(over_limit) == 65537
+      assert Oidc.usable_key_set(at_limit)
+      assert Result.is_ok(check_with(at_limit))
+      assert !Oidc.usable_key_set(over_limit)
+      match check_with(over_limit) do
+      Err(Invalid) -> ()
+      _ -> assert false
+      end
+    end
+  end
+
+  describe "cache bounds" do
+    test "accepts exactly the proved ranges" do
+      assert Oidc.Bounds.valid_cache(900, 30)
+      assert Oidc.Bounds.valid_cache(60, 59)
+      assert Oidc.Bounds.valid_cache(60, 10)
+      assert Oidc.Bounds.valid_cache(86400, 300)
+      assert !Oidc.Bounds.valid_cache(60, 60)
+      assert !Oidc.Bounds.valid_cache(59, 10)
+      assert !Oidc.Bounds.valid_cache(86401, 30)
+      assert !Oidc.Bounds.valid_cache(900, 9)
+      assert !Oidc.Bounds.valid_cache(900, 301)
+    end
+    test "the lemma runs on settings that satisfy its premise" do
+      assert Oidc.Bounds.valid_cache(900, 30)
+      assert Oidc.Bounds.refresh_ends_before_retry(900, 30) == ()
+      assert Oidc.Bounds.valid_cache(60, 10)
+      assert Oidc.Bounds.refresh_ends_before_retry(60, 10) == ()
+    end
+  end
+
+end

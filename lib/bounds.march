@@ -31,4 +31,15 @@ mod Oidc.Bounds do
     ()
   end
 
+  doc """Cache lifetime of 60 to 86400 seconds and cooldown of 10 to 300 seconds, with the lifetime longer than the cooldown."""
+  fn valid_cache(lifetime : Int, cooldown : Int) : { Bool | _ == (lifetime >= 60 && lifetime <= 86400 && cooldown >= 10 && cooldown <= 300 && lifetime > cooldown) } do
+    lifetime >= 60 && lifetime <= 86400 && cooldown >= 10 && cooldown <= 300 && lifetime > cooldown
+  end
+
+  doc """Valid cache settings never allow a refresh to be retried sooner than 10 seconds."""
+  @[lemma]
+  fn refresh_ends_before_retry(lifetime : Int, cooldown : Int) : { Unit | !valid_cache(lifetime, cooldown) || cooldown * 1000 >= 10000 } do
+    ()
+  end
+
 end
