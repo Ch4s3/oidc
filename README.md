@@ -25,3 +25,7 @@ The application handles key fetching, replay protection, and authorization based
 ## Tests
 
 Run `forge check` and `forge test` with the pinned toolchain. The tests use a public, independently signed fixture. They exercise signature verification, audience and expiry checks, key selection, and rejection of duplicate claims.
+
+## License
+
+[MIT](LICENSE).
