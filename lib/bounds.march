@@ -1,0 +1,34 @@
+mod Oidc.Bounds do
+
+  cap verified
+
+  type Epoch = { Int | _ >= 0 && _ <= 4102444800 }
+
+  doc """Maximum compact assertion size in bytes."""
+  fn max_assertion_size() : { Int | _ == 12288 } do
+    12288
+  end
+
+  doc """Check whether the signature and RSA modulus have equal bounded lengths and the input fits the assertion limit."""
+  fn valid_sizes(modulus : Int, message : Int, signature : Int) : { Bool | _ == (modulus >= 256 && modulus <= 512 && message > 0 && message <= 12288 && signature == modulus) } do
+    modulus >= 256 && modulus <= 512 && message > 0 && message <= 12288 && signature == modulus
+  end
+
+  doc """An accepted size tuple contains at least 2048 bits of modulus storage and has a nonempty signature and message."""
+  @[lemma]
+  fn valid_sizes_nonempty(modulus : Int, message : Int, signature : Int) : { Unit | !valid_sizes(modulus, message, signature) || modulus > 0 && message > 0 && signature > 0 } do
+    ()
+  end
+
+  doc """Validate the assertion's time window with 30 seconds of clock skew and a maximum age and lifetime of 600 seconds."""
+  fn valid_window(issued : Epoch, active : Epoch, expires : Epoch, now : Epoch) : { Bool | _ == (issued < expires && active < expires && expires <= issued + 600 && issued <= now + 30 && active <= now + 30 && now <= issued + 630 && now < expires + 30) } do
+    issued < expires && active < expires && expires <= issued + 600 && issued <= now + 30 && active <= now + 30 && now <= issued + 630 && now < expires + 30
+  end
+
+  doc """An accepted assertion cannot remain active after its replay marker expires."""
+  @[lemma]
+  fn replay_expiry_covers_validity(issued : { Int | _ >= 0 && _ <= 4102444800 }, active : { Int | _ >= 0 && _ <= 4102444800 }, expires : { Int | _ >= 0 && _ <= 4102444800 }, now : { Int | _ >= 0 && _ <= 4102444800 }) : { Unit | !valid_window(issued, active, expires, now) || now < expires + 30 } do
+    ()
+  end
+
+end

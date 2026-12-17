@@ -1,0 +1,309 @@
+mod Oidc do
+
+  needs IO.Foreign
+
+  type Epoch = { Int | _ >= 0 && _ <= 4102444800 }
+
+  type Error = Invalid | UnknownKey
+
+  ptype Assertion = Assertion(String, String, Bytes, String)
+
+  ptype VerifiedClaims = VerifiedClaims(Json.JsonValue, Epoch)
+
+  doc """The configured GitHub Actions issuer. Only this issuer is accepted by this profile."""
+  fn issuer() : String do
+    "https://token.actions.githubusercontent.com"
+  end
+
+  pfn unique_fields(fields : List((String, Json.JsonValue))) : Bool do
+    match fields do
+    Nil -> true
+    Cons((name, _), rest) -> do
+      if List.any(rest, fn pair -> match pair do
+      (other, _) -> name == other
+      end) do
+        false
+      else
+        unique_fields(rest)
+      end
+    end
+    end
+  end
+
+  pfn bounded_depth(source : String, index : Int, depth : Int, quoted : Bool) : Bool do
+    let ch = string_byte_at(source, index)
+    if ch < 0 do
+      depth == 0 && !quoted
+    else
+      if quoted do
+        if ch == 92 do
+          bounded_depth(source, index + 2, depth, true)
+        else
+          bounded_depth(source, index + 1, depth, ch != 34)
+        end
+      else
+        if ch == 123 || ch == 91 do
+          if depth < 8 do
+            bounded_depth(source, index + 1, depth + 1, false)
+          else
+            false
+          end
+        else
+          if ch == 125 || ch == 93 do
+            if depth > 0 do
+              bounded_depth(source, index + 1, depth - 1, false)
+            else
+              false
+            end
+          else
+            bounded_depth(source, index + 1, depth, ch == 34)
+          end
+        end
+      end
+    end
+  end
+
+  doc """Parse a bounded JSON object and reject duplicate members before any lookup."""
+  fn bounded_object(source : String, max_fields : { Int | _ >= 1 && _ <= 128 }) : Result(Json.JsonValue, Error) do
+    if String.byte_size(source) > 65536 do
+      Err(Invalid)
+    else
+      if bounded_depth(source, 0, 0, false) do
+        match Json.parse(source) do
+        Ok(Json.Object(fields)) -> do
+          if List.length(fields) <= max_fields && unique_fields(fields) do
+            Ok(Json.Object(fields))
+          else
+            Err(Invalid)
+          end
+        end
+        _ -> Err(Invalid)
+        end
+      else
+        Err(Invalid)
+      end
+    end
+  end
+
+  doc """Read an OIDC JSON object with no more than 64 top-level fields."""
+  fn object(source : String) : Result(Json.JsonValue, Error) do
+    bounded_object(source, 64)
+  end
+
+  pfn b64(source : String) : Result(Bytes, Error) do
+    match Crypto.base64_url_decode(source) do
+    Ok(bytes) -> do
+      if source != "" && Crypto.base64_url_encode(Bytes.to_string(bytes)) == source do
+        Ok(bytes)
+      else
+        Err(Invalid)
+      end
+    end
+    Err(_) -> Err(Invalid)
+    end
+  end
+
+  pfn string_field(obj : Json.JsonValue, name : String) : Option(String) do
+    match Json.get(obj, name) do
+    Some(Json.Str(value)) -> Some(value)
+    _ -> None
+    end
+  end
+
+  pfn supported_header(obj : Json.JsonValue) : Bool do
+    string_field(obj, "alg") == Some("RS256") && List.all(["crit", "jku", "x5u", "jwk", "x5c", "b64"], fn name -> Option.is_none(Json.get(obj, name)))
+  end
+
+  doc """Read the compact envelope and parse its bounded header. The returned envelope has no authenticated claims."""
+  fn parse(token : String) : Result(Assertion, Error) do
+    if String.byte_size(token) > Oidc.Bounds.max_assertion_size() do
+      Err(Invalid)
+    else
+      match String.split(token, ".") do
+      Cons(header, Cons(payload, Cons(signature, Nil))) -> do
+        match (b64(header), b64(signature)) do
+        (Ok(header_bytes), Ok(signature_bytes)) -> do
+          match object(Bytes.to_string(header_bytes)) do
+          Ok(parsed) -> do
+            match string_field(parsed, "kid") do
+            Some(id) -> do
+              if id != "" && String.byte_size(id) <= 128 && supported_header(parsed) do
+                Ok(
+                  Assertion(
+                    id,
+                    header ++ "." ++ payload,
+                    signature_bytes,
+                    payload
+                  )
+                )
+              else
+                Err(Invalid)
+              end
+            end
+            None -> Err(Invalid)
+            end
+          end
+          Err(e) -> Err(e)
+          end
+        end
+        _ -> Err(Invalid)
+        end
+      end
+      _ -> Err(Invalid)
+      end
+    end
+  end
+
+  pfn rsa_key(key : Json.JsonValue) : Result(Bytes, Error) do
+    match key do
+    Json.Object(fields) -> do
+      if unique_fields(fields) && string_field(key, "kty") == Some("RSA") && string_field(key, "alg") == Some("RS256") && string_field(key, "use") == Some("sig") && string_field(key, "e") == Some("AQAB") do
+        match string_field(key, "n") do
+        Some(modulus) -> b64(modulus)
+        None -> Err(Invalid)
+        end
+      else
+        Err(Invalid)
+      end
+    end
+    _ -> Err(Invalid)
+    end
+  end
+
+  pfn find_key(keys : String, id : String) : Result(Bytes, Error) do
+    if String.byte_size(keys) > 65536 do
+      Err(Invalid)
+    else
+      match object(keys) do
+      Ok(obj) -> do
+        match Json.get(obj, "keys") do
+        Some(Json.Array(entries)) -> do
+          if List.length(entries) > 32 do
+            Err(Invalid)
+          else
+            match List.filter(entries, fn key -> string_field(key, "kid") == Some(id)) do
+            Cons(key, Nil) -> rsa_key(key)
+            Nil -> Err(UnknownKey)
+            _ -> Err(Invalid)
+            end
+          end
+        end
+        _ -> Err(Invalid)
+        end
+      end
+      Err(e) -> Err(e)
+      end
+    end
+  end
+
+  pfn epoch(n : Int) : Option(Epoch) do
+    if n >= 0 && n <= 4102444800 do Some(n) else None end
+  end
+
+  pfn numeric_date(obj : Json.JsonValue, key : String) : Option(Epoch) do
+    match Json.get(obj, key) do
+    Some(Json.Number(value)) -> do
+      if value >= 0.0 && value <= 4102444800.0 do
+        do
+          let seconds = float_to_int(value)
+          if int_to_float(seconds) == value do epoch(seconds) else None end
+        end
+      else
+        None
+      end
+    end
+    _ -> None
+    end
+  end
+
+  pfn nonempty(obj : Json.JsonValue, name : String) : Bool do
+    match string_field(obj, name) do
+    Some(value) -> value != "" && String.byte_size(value) <= 512
+    None -> false
+    end
+  end
+
+  pfn check_payload(payload : String, audience : String, now : Epoch) : Result(VerifiedClaims, Error) do
+    match b64(payload) do
+    Err(e) -> Err(e)
+    Ok(decoded) -> do
+      let source = Bytes.to_string(decoded)
+      match object(source) do
+      Err(e) -> Err(e)
+      Ok(parsed) -> do
+        if string_field(parsed, "iss") == Some(issuer()) && audience != "" && string_field(parsed, "aud") == Some(audience) && nonempty(parsed, "sub") && nonempty(parsed, "jti") do
+          match (numeric_date(parsed, "iat"), numeric_date(parsed, "nbf"), numeric_date(parsed, "exp")) do
+          (Some(iat), Some(nbf), Some(exp)) -> do
+            if iat >= 0 && iat <= 4102444800 && nbf >= 0 && nbf <= 4102444800 && exp >= 0 && exp <= 4102444800 do
+              if Oidc.Bounds.valid_window(iat, nbf, exp, now) do
+                Ok(VerifiedClaims(parsed, exp))
+              else
+                Err(Invalid)
+              end
+            else
+              Err(Invalid)
+            end
+          end
+          _ -> Err(Invalid)
+          end
+        else
+          Err(Invalid)
+        end
+      end
+      end
+    end
+    end
+  end
+
+  doc """Verify the original signing input against an exact signing key and validate the GitHub Actions claim profile."""
+  fn verify(assertion : Assertion, keys : String, audience : String, now : Int) : Result(VerifiedClaims, Error) do
+    if now >= 0 && now <= 4102444800 do
+      match assertion do
+      Assertion(kid, signing_input, signature, payload) -> do
+        match find_key(keys, kid) do
+        Err(e) -> Err(e)
+        Ok(modulus) -> do
+          if Oidc.Rs256.verify(modulus, signing_input, signature) do
+            check_payload(payload, audience, now)
+          else
+            Err(Invalid)
+          end
+        end
+        end
+      end
+      end
+    else
+      Err(Invalid)
+    end
+  end
+
+  doc """Parse and verify a compact GitHub Actions JWT against a trusted JWKS document."""
+  fn check(token : String, keys : String, audience : String, now : Int) : Result(VerifiedClaims, Error) do
+    match parse(token) do
+    Err(e) -> Err(e)
+    Ok(assertion) -> verify(assertion, keys, audience, now)
+    end
+  end
+
+  doc """Read a string claim from a signature- and profile-validated assertion."""
+  fn text(claims : VerifiedClaims, name : String) : Option(String) do
+    match claims do
+    VerifiedClaims(obj, _) -> string_field(obj, name)
+    end
+  end
+
+  doc """Read a claim value from an authenticated assertion without coercing its JSON type."""
+  fn value(claims : VerifiedClaims, name : String) : Option(Json.JsonValue) do
+    match claims do
+    VerifiedClaims(obj, _) -> Json.get(obj, name)
+    end
+  end
+
+  doc """Unix expiration time of the original assertion, in seconds."""
+  fn expires_at(claims : VerifiedClaims) : Epoch do
+    match claims do
+    VerifiedClaims(_, expires) -> expires
+    end
+  end
+
+end

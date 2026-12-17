@@ -1,0 +1,21 @@
+mod Oidc.Rs256 do
+
+  needs Ffi
+  needs IO.Foreign
+
+  extern "oidc" : Cap(Ffi) do
+    fn verify_native(modulus : String, input : String, signature : String) : Int = "march_oidc_rs256_verify"
+  end
+
+  doc """Verify an RS256 signature over the original compact JWS signing input, using a big-endian RSA modulus and public exponent 65537."""
+  fn verify(modulus : Bytes, input : String, signature : Bytes) : Bool do
+    -- The pinned FFI passes String cells directly. Preserve arbitrary octets
+    -- with explicit Byte-to-String views instead of passing Bytes wrappers.
+    if Oidc.Bounds.valid_sizes(Bytes.length(modulus), String.byte_size(input), Bytes.length(signature)) do
+      verify_native(Bytes.to_string(modulus), input, Bytes.to_string(signature)) == 1
+    else
+      false
+    end
+  end
+
+end

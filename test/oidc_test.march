@@ -1,0 +1,52 @@
+-- Public fixture signed independently with an ephemeral OpenSSL RSA key.
+mod OidcTest do
+
+  needs IO.Foreign
+
+  pfn assertion() do
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9.qc--nITM4FPTysT6oy9hW0cA8c-woAZuz07TNJbh-Si5ZNcEGrIex2xmx-rEXgPIphYpdvZ2s1o9U1bAaAJHZS5oBD8JhWSR81a2B9_PG2FYCibf_wxL9L2svJsq2GCU3PNXLgjDWMmtclUKUqdLcl8tbjzgI2nRmb3x-W0qDP5nDQ4EZ0mUECvFcuCjwhUlRq1yjzqTSFKV15p466SIBbEJ266KavDRwiXtL0PuSOKd_TIlrKJmN6K6NOHtW1MwvkqO6xiv10oQ4wKOc5Yg3yFc8ItNB00fYBnecGnyv7874ukkngQ6ZbgMmcTAAFE8bTWDnpzY05hpYWLYs2NgfQ"
+  end
+
+  pfn keys() do
+    "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"fixture-key\",\"n\":\"x6zQjJwAdQqlXSeSMfThu5nejF4Rdk4O0DrdKuwErjR8Uai_ACx2PHIAyoseP7pZEBis2mr3gvtiy_vQ-BVuig55296bWDDcigpGxXhf-JTlCtE-bo358rqOo5K8G1Q4XuTywQ5FgXkajmcIFjDAKcjWES4IqdIetiQYoSxVHIgPvioq7hrPJr1bdBbk7gYgobHEY2cEpravZwCS8UqYz-BmqWj2c48uma8oL1pWZ690nikxTdcUYoPRszq0M3njutuivPhPRJtzxAQEUZDHK5jxXcmO0OTiTVJrHymt-H6j4wWpqMhzkSz8M-l70UvThRyxKe92VmgVQ1iq7YaDzw\",\"e\":\"AQAB\"}]}"
+  end
+
+  pfn audience() do
+    "https://forgepm.org"
+  end
+
+  pfn now() do
+    1797440100
+  end
+
+  describe "GitHub Actions assertions" do
+    test "verifies RS256 and exposes authenticated claims" do
+      match Oidc.check(assertion(), keys(), audience(), now()) do
+      Ok(claims) -> do
+        assert Oidc.text(claims, "repository_id") == Some("12345")
+        assert Oidc.expires_at(claims) == 1797440300
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "rejects tampering and the wrong audience" do
+      assert Result.is_err(Oidc.check(assertion() ++ "a", keys(), audience(), now()))
+      assert Result.is_err(Oidc.check(assertion(), keys(), "https://staging.example", now()))
+    end
+    test "rejects an assertion at its skew-adjusted expiry boundary" do
+      assert Result.is_ok(Oidc.check(assertion(), keys(), audience(), 1797440329))
+      assert Result.is_err(Oidc.check(assertion(), keys(), audience(), 1797440330))
+    end
+    test "returns UnknownKey for a well-formed key set missing the signing key" do
+      match Oidc.check(assertion(), "{\"keys\":[]}", audience(), now()) do
+      Err(UnknownKey) -> ()
+      _ -> assert false
+      end
+    end
+    test "rejects duplicate members in either signed section" do
+      assert Result.is_err(Oidc.check("eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImF1ZCI6Imh0dHBzOi8vZm9yZ2VwbS5vcmcifQ.KO7s6gikBCKBzZ7zsUhVTtJZfbStViMG6FlePO07bbnY7Oe_KvJ1Y--L5C61822N45imfcMmqisVXe_Fwb2fKZCeHbAst6cctum47jHUA6a0EWRAgiuXAjL3bL8BYp4MoPzw6Qq2GVDUbL4qcUXpocanLJgJCjD3eQGiS1NXsCX0_NueCwJJUwVMMYNoypNnuWz09UhWHC0HDj2wtwNF7BFMZ2j0oI1VAfBAKPVZT1Fqkv8hJnlvnA2TxDL2_6zoiNC7nCg-X19n4ZcZdKnBJITXUXHvVKN0l_KYMxOeLZNkWb82Q04SBItGrR50NMXu5eio_kSFLgjgxkINnaniXQ", keys(), audience(), now()))
+      assert Result.is_err(Oidc.check("eyJhbGciOiJSUzI1NiIsImtpZCI6Im90aGVyLWtleSIsImtpZCI6ImZpeHR1cmUta2V5In0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9.wdjxPYx2PHNEBeIHcpEi_ypBSRHbm7dGIpXypMWHO9aILbNRsFoE9UgaTxLlbrys3wDXgX-MUEaeJqavnC8p2L8V3qAotqI1tz6WdMtBdxT7C4ijAhy1GRwsO39oMJ5Vd9NrZLazwkRHNPZjvOuxKg-FH4CtneGyEgVtfnFdSNZHvOs_WPladLgc4UfvWAmPupcEpUjdzf5WdCj5dkn8sqJEEiEyfShy65Hz_jvxxPC5H1xR91vA2KlX-LSw2h22fNwi07M9EpA86YA3Qk02nadUZ0vTlP83DFD0wNJwwjYiELg2Rocr8IMgwKfqSqBAUCePm35CtspPk7qYbB8-gQ", keys(), audience(), now()))
+    end
+  end
+
+end
