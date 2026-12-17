@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install native dependencies on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang libssl-dev zlib1g-dev libbrotli-dev libzstd-dev
+      - name: Install native dependencies on macOS
+        if: runner.os == 'macOS'
+        run: brew install openssl@3 blake3 zstd brotli
+      - name: Install March
+        run: |
+          MARCH_VERSION="$(cat .march-version)"
+          export MARCH_VERSION
+          curl --fail --silent --show-error --location --proto '=https' \
+            --output "$RUNNER_TEMP/install.sh" \
+            "https://github.com/march-language/march/releases/download/${MARCH_VERSION}/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.march/bin" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: forge format --check
+      - name: Check
+        run: forge check
+      - name: Test
+        run: forge test
+      - name: Build the release archive
+        run: python3 .github/scripts/archive.py "$RUNNER_TEMP/oidc.tar.gz" HEAD
+      - name: Build and run a clean consumer
+        run: python3 .github/scripts/check_consumer.py examples/verify_fixture --archive "$RUNNER_TEMP/oidc.tar.gz"
