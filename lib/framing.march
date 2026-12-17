@@ -1,0 +1,328 @@
+mod Oidc.Framing do
+
+  -- A parser that disagrees with its peer about where a message ends is how response smuggling
+  -- starts, so this accepts one narrow reading of HTTP/1.1 and refuses everything else: CRLF
+  -- line endings only, one length source, no folding, no chunk extensions, no trailers.
+
+  pfn max_body() : Int do
+    65536
+  end
+
+  pfn max_response() : Int do
+    98304
+  end
+
+  pfn is_digit(ch : Int) : Bool do
+    ch >= 48 && ch <= 57
+  end
+
+  -- The value of a hex digit, or -1.
+  pfn hex_value(ch : Int) : Int do
+    if is_digit(ch) do
+      ch - 48
+    else
+      if ch >= 97 && ch <= 102 do
+        ch - 87
+      else
+        if ch >= 65 && ch <= 70 do ch - 55 else -1 end
+      end
+    end
+  end
+
+  pfn digits_value(source : String, index : Int, stop : Int, acc : Int) : Int do
+    if index >= stop do
+      acc
+    else
+      digits_value(
+        source,
+        index + 1,
+        stop,
+        acc * 10 + string_byte_at(source, index) - 48
+      )
+    end
+  end
+
+  pfn all_digits(source : String, index : Int, stop : Int) : Bool do
+    if index >= stop do
+      true
+    else
+      is_digit(string_byte_at(source, index)) && all_digits(source, index + 1, stop)
+    end
+  end
+
+  -- Printable ASCII, bytes above it, and tab. Everything else, NUL and a lone CR or LF included,
+  -- is refused so that no reader can see a line break where this one does not.
+  pfn all_line_chars(source : String, index : Int, stop : Int) : Bool do
+    if index >= stop do
+      true
+    else
+      do
+        let ch = string_byte_at(source, index)
+        (ch >= 32 && ch != 127 || ch == 9) && all_line_chars(source, index + 1, stop)
+      end
+    end
+  end
+
+  pfn all_name_chars(source : String, index : Int, stop : Int) : Bool do
+    if index >= stop do
+      true
+    else
+      do
+        let ch = string_byte_at(source, index)
+        ch > 32 && ch < 127 && all_name_chars(source, index + 1, stop)
+      end
+    end
+  end
+
+  -- Index of the first ':' at or after `index`, or -1.
+  pfn find_colon(source : String, index : Int, stop : Int) : Int do
+    if index >= stop do
+      -1
+    else
+      if string_byte_at(source, index) == 58 do
+        index
+      else
+        find_colon(source, index + 1, stop)
+      end
+    end
+  end
+
+  pfn status_line(line : String) : Result(Int, String) do
+    let size = String.byte_size(line)
+    if !(String.starts_with(line, "HTTP/1.1 ") || String.starts_with(line, "HTTP/1.0 ")) do
+      Err("bad status line")
+    else
+      if size < 12 || !all_digits(line, 9, 12) do
+        Err("bad status line")
+      else
+        if size > 12 && string_byte_at(line, 12) != 32 do
+          Err("bad status line")
+        else
+          Ok(digits_value(line, 9, 12, 0))
+        end
+      end
+    end
+  end
+
+  -- The Content-Length and Transfer-Encoding values seen so far, each in order.
+  type Framing = { lengths : List(String), encodings : List(String) }
+
+  pfn header_lines(lines : List(String), seen : Framing) : Result(Framing, String) do
+    match lines do
+    Nil -> Ok(seen)
+    Cons(line, rest) -> do
+      let size = String.byte_size(line)
+      let colon = find_colon(line, 0, size)
+      if size == 0 || string_byte_at(line, 0) == 32 || string_byte_at(line, 0) == 9 do
+        Err("obsolete line folding")
+      else
+        if colon < 1 || !all_name_chars(line, 0, colon) do
+          Err("bad header line")
+        else
+          do
+            let name = String.to_lowercase(string_slice(line, 0, colon))
+            let value = String.trim(string_slice(line, colon + 1, size - colon - 1))
+            if name == "content-length" do
+              header_lines(
+                rest,
+                {
+                  lengths: Cons(value, seen.lengths),
+                  encodings: seen.encodings
+                }
+              )
+            else
+              if name == "transfer-encoding" do
+                header_lines(
+                  rest,
+                  {
+                    lengths: seen.lengths,
+                    encodings: Cons(value, seen.encodings)
+                  }
+                )
+              else
+                header_lines(rest, seen)
+              end
+            end
+          end
+        end
+      end
+    end
+    end
+  end
+
+  pfn lines_ok(lines : List(String)) : Bool do
+    match lines do
+    Nil -> true
+    Cons(line, rest) -> all_line_chars(line, 0, String.byte_size(line)) && lines_ok(rest)
+    end
+  end
+
+  -- At most 6 digits are converted, so a hostile length cannot overflow before it is compared.
+  pfn declared_length(value : String) : Result(Int, String) do
+    let size = String.byte_size(value)
+    if size < 1 || size > 6 || !all_digits(value, 0, size) do
+      Err("bad content length")
+    else
+      do
+        let n = digits_value(value, 0, size, 0)
+        if n > max_body() do Err("body too large") else Ok(n) end
+      end
+    end
+  end
+
+  -- Size line at `pos`: 1 to 5 hex digits and exactly CRLF. Returns the size and the index after it.
+  pfn chunk_size(body : String, pos : Int, size : Int, digits : Int, acc : Int) : Result((Int, Int), String) do
+    if pos >= size do
+      Err("truncated chunk")
+    else
+      do
+        let ch = string_byte_at(body, pos)
+        let v = hex_value(ch)
+        if v >= 0 do
+          if digits >= 5 do
+            Err("bad chunk size")
+          else
+            chunk_size(body, pos + 1, size, digits + 1, acc * 16 + v)
+          end
+        else
+          if digits == 0 || ch != 13 do
+            Err("bad chunk size")
+          else
+            if pos + 1 >= size do
+              Err("truncated chunk")
+            else
+              if string_byte_at(body, pos + 1) != 10 do
+                Err("bad chunk size")
+              else
+                Ok((acc, pos + 2))
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  pfn is_crlf_at(body : String, pos : Int) : Bool do
+    string_byte_at(body, pos) == 13 && string_byte_at(body, pos + 1) == 10
+  end
+
+  -- `chunks` holds the decoded pieces, newest first; `total` is their combined size.
+  pfn decode_chunks(body : String, pos : Int, total : Int, chunks : List(String)) : Result(String, String) do
+    let size = String.byte_size(body)
+    match chunk_size(body, pos, size, 0, 0) do
+    Err(e) -> Err(e)
+    Ok((n, data)) -> do
+      if total + n > max_body() do
+        Err("body too large")
+      else
+        if n == 0 do
+          if data + 2 == size && is_crlf_at(body, data) do
+            Ok(String.join(List.reverse(chunks), ""))
+          else
+            Err("bad chunked ending")
+          end
+        else
+          if data + n + 2 > size do
+            Err("truncated chunk")
+          else
+            if !is_crlf_at(body, data + n) do
+              Err("bad chunk ending")
+            else
+              decode_chunks(
+                body,
+                data + n + 2,
+                total + n,
+                Cons(string_slice(body, data, n), chunks)
+              )
+            end
+          end
+        end
+      end
+    end
+    end
+  end
+
+  pfn frame_body(seen : Framing, body : String, clean : Bool) : Result(String, String) do
+    match (seen.lengths, seen.encodings) do
+    (Nil, Nil) -> do
+      if !clean do
+        Err("incomplete response")
+      else
+        if String.byte_size(body) > max_body() do
+          Err("body too large")
+        else
+          Ok(body)
+        end
+      end
+    end
+    (Cons(value, Nil), Nil) -> do
+      match declared_length(value) do
+      Err(e) -> Err(e)
+      Ok(n) -> do
+        if String.byte_size(body) == n do
+          Ok(body)
+        else
+          Err("body length mismatch")
+        end
+      end
+      end
+    end
+    (Nil, Cons(value, Nil)) -> do
+      if String.to_lowercase(value) == "chunked" do
+        decode_chunks(body, 0, 0, [])
+      else
+        Err("unsupported transfer encoding")
+      end
+    end
+    (Nil, _) -> Err("conflicting transfer encoding")
+    (_, Nil) -> Err("conflicting length")
+    _ -> Err("conflicting length")
+    end
+  end
+
+  doc """Frame a bounded HTTP/1.1 response read from a connection. `clean` is true only if the peer closed the connection properly. Anything ambiguous is refused."""
+  fn response(raw : String, clean : Bool) : Result({ status : Int, body : String }, String) do
+    if String.byte_size(raw) > max_response() do
+      Err("response too large")
+    else
+      match String.index_of(raw, "\r\n\r\n") do
+      None -> Err("no end of headers")
+      Some(end_of_head) -> do
+        let head = string_slice(raw, 0, end_of_head)
+        let body =
+          string_slice(
+            raw,
+            end_of_head + 4,
+            String.byte_size(raw) - end_of_head - 4
+          )
+        let lines = String.split(head, "\r\n")
+        if !lines_ok(lines) do
+          Err("bad character in headers")
+        else
+          match lines do
+          Nil -> Err("bad status line")
+          Cons(first, rest) -> do
+            match status_line(first) do
+            Err(e) -> Err(e)
+            Ok(status) -> do
+              match header_lines(rest, { lengths: [], encodings: [] }) do
+              Err(e) -> Err(e)
+              Ok(seen) -> do
+                match frame_body(seen, body, clean) do
+                Err(e) -> Err(e)
+                Ok(decoded) -> Ok({ status: status, body: decoded })
+                end
+              end
+              end
+            end
+            end
+          end
+          end
+        end
+      end
+      end
+    end
+  end
+
+end
