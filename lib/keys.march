@@ -7,6 +7,7 @@ mod Oidc.Keys do
 
   needs IO.Foreign
   needs IO.Mut
+  needs IO.Clock
 
   -- How long fetched keys are used, and the shortest time between two refreshes.
   type Settings = { lifetime_s : Int, cooldown_s : Int }
@@ -155,6 +156,31 @@ mod Oidc.Keys do
     else
       Err(InvalidSettings)
     end
+  end
+
+  -- The real effects. `get` adapts Oidc.Https.get's reply to Reply. A refused clock is None.
+  pfn real_effects() do
+    {
+      get: fn request -> match request do
+      (url, allowed_ms) -> do
+        Result.map(
+          Oidc.Https.get(url, allowed_ms),
+          fn reply -> { status: reply.status, body: reply.body }
+        )
+      end
+      end,
+      wall_s: fn () -> match System.now() do
+      Ok(seconds) -> Some(float_floor(seconds))
+      Err(_) -> None
+      end,
+      monotonic_ms: fn () -> sys_uptime_ms(),
+      pause_ms: fn n -> sleep_ms(n)
+    }
+  end
+
+  doc """Open a cache that fetches over HTTPS with Oidc.Https.get. `name` is used unchanged as the Vault table's name, so a program can grant exactly that table. Opening the same name and source again shares the keys, and must use the same settings. Using the cache needs IO.NetConnect for the source's hosts, IO.NetConnect.TLS, and IO.Clock for token times; a refused clock or connection makes a check Unavailable, never a panic."""
+  fn open(name : String, source : Oidc.Source.Source, settings : Settings) do
+    open_with(name, source, settings, real_effects())
   end
 
   pfn attempt_key(state, attempt : Int) : String do

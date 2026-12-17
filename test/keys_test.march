@@ -522,4 +522,22 @@ mod KeysTest do
     end
   end
 
+  describe "the real cache" do
+    test "opens with valid settings, without fetching" do
+      assert Result.is_ok(Oidc.Keys.open("cache.real", github(), Oidc.Keys.defaults()))
+    end
+    test "refuses invalid settings" do
+      let opened =
+        Oidc.Keys.open(
+          "cache.real.bad",
+          github(),
+          { lifetime_s: 30, cooldown_s: 10 }
+        )
+      assert match opened do
+      Err(InvalidSettings) -> true
+      _ -> false
+      end
+    end
+  end
+
 end

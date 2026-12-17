@@ -43,6 +43,13 @@ jobs:
         run: forge check
       - name: Test
         run: forge test
+      - name: Test HTTPS against a local server
+        run: python3 test/https/run.py
+      # On macOS, concurrent HTTPS fetches hang inside March's own TLS (an OpenSSL rwlock in
+      # SSL_CTX_new under the runtime's preemption) at v0.10.0 and cb87e37. See test/https/run.py.
+      - name: Test concurrent HTTPS fetches and verifications
+        if: runner.os == 'Linux'
+        run: python3 test/https/run.py --race
       - name: Build the release archive
         run: python3 .github/scripts/archive.py "$RUNNER_TEMP/oidc.tar.gz" HEAD
       - name: Build and run a clean consumer

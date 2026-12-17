@@ -1,0 +1,12 @@
+[package]
+name = "https_probe"
+version = "0.1.0"
+type = "app"
+entrypoint = "lib/probe.march"
+description = "Drives Oidc.Https against the local TLS server that test/https/run.py starts"
+
+[deps]
+oidc = { path = "../../..", grant = ["IO.Foreign", "IO.NetConnect", "IO.NetConnect.TLS"] }
+
+[ffi]
+dependencies = ["oidc"]
