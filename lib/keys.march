@@ -178,7 +178,7 @@ mod Oidc.Keys do
     }
   end
 
-  doc """Open a cache that fetches over HTTPS with Oidc.Https.get. `name` is used unchanged as the Vault table's name, so a program can grant exactly that table. Opening the same name and source again shares the keys, and must use the same settings. Using the cache needs IO.NetConnect for the source's hosts, IO.NetConnect.TLS, and IO.Clock for token times; a refused clock or connection makes a check Unavailable, never a panic."""
+  doc """Open a cache that fetches over HTTPS with Oidc.Https.get. `name` is used unchanged as the Vault table's name, so a program can grant exactly that table. Opening the same name and source again shares the keys, and must use the same settings. A consumer grants: `IO.Mut` for the table `name` (opening it; a refusal is `StoreUnavailable`), `IO.Foreign` (RS256 verification in native code), `IO.NetConnect` for the source's hosts and ports (`host:port`), `IO.NetConnect.TLS`, and `IO.Clock` (token times). A refused clock or connection makes a check `Unavailable`, never a panic."""
   fn open(name : String, source : Oidc.Source.Source, settings : Settings) do
     open_with(name, source, settings, real_effects())
   end

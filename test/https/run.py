@@ -186,6 +186,18 @@ class Server:
             return
         elif path == "/large":
             conn.sendall(response(b"x" * (LIMIT + 1)))
+        elif path == "/endless":
+            # No length, then 16 KiB blocks for up to 10 s or 4 MiB: only the client's own read
+            # cap can end this early.
+            conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            block = b"x" * 16384
+            ends = time.monotonic() + 10
+            for _ in range(256):
+                if self.stopping.is_set() or time.monotonic() > ends:
+                    return
+                conn.sendall(block)
+                time.sleep(0.01)
+            return
         elif path == "/close-delimited":
             conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n" + KEYS)
         elif path == "/truncated":
@@ -275,6 +287,7 @@ def main():
             ("stall after headers", get(main_server, "/stall"), "error", 4, None),
             ("trickle", get(main_server, "/trickle"), "error", 6, None),
             ("response over 98,304 bytes", get(main_server, "/large"), "error", None, None),
+            ("endless response stops at the read cap", get(main_server, "/endless"), "error", 2, None),
             ("TCP accepted, no handshake", get(silent, "/keys"), "error", 4, None),
             ("CA not trusted", get(main_server, "/keys", untrusted), "error", None, None),
             ("certificate for other.example", get(other_name, "/keys"), "error", None, None),
