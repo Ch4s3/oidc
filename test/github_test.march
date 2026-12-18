@@ -1,0 +1,173 @@
+-- A rule that lets the wrong run through is a supply-chain hole, so every rule has a token that only it refuses.
+mod OidcGitHubTest do
+
+  needs IO.Foreign
+
+  pfn claims(token : String) : Option(Oidc.VerifiedClaims) do
+    Result.to_option(
+      Oidc.check(
+        token,
+        OidcFixtures.keys_a(),
+        OidcFixtures.audience(),
+        OidcFixtures.now()
+      )
+    )
+  end
+
+  pfn identity_of(token : String) : Option(Oidc.GitHub.Identity) do
+    match claims(token) do
+    Some(verified) -> Oidc.GitHub.identity(verified)
+    None -> None
+    end
+  end
+
+  pfn variant(name : String) : Option(Oidc.GitHub.Identity) do
+    identity_of(OidcFixtures.token(name))
+  end
+
+  -- Consumers must be able to name every public type in their own annotations.
+  pfn repository_text(id : Oidc.GitHub.RepositoryId) : String do
+    Oidc.GitHub.repository_id_text(id)
+  end
+
+  pfn owner_text(id : Oidc.GitHub.OwnerId) : String do
+    Oidc.GitHub.owner_id_text(id)
+  end
+
+  pfn audit(run : Oidc.GitHub.Run) : List((String, String)) do
+    Oidc.GitHub.audit_fields(run)
+  end
+
+  pfn policy_with(environment : String) : Oidc.GitHub.Policy do
+    match (Oidc.GitHub.repository_id("12345"), Oidc.GitHub.owner_id("98765")) do
+    (Some(repository), Some(owner)) -> do
+      {
+        repository_id: repository,
+        owner_id: owner,
+        workflow: ".github/workflows/release.yml",
+        branch: "main",
+        environment: environment
+      }
+    end
+    _ -> panic("standard policy IDs must parse")
+    end
+  end
+
+  pfn policy() : Oidc.GitHub.Policy do
+    policy_with("forgepm")
+  end
+
+  pfn authorized(policy : Oidc.GitHub.Policy, identity : Option(Oidc.GitHub.Identity)) : Option(Oidc.GitHub.Run) do
+    match identity do
+    Some(found) -> Oidc.GitHub.authorize(policy, found)
+    None -> None
+    end
+  end
+
+  pfn permits(name : String) : Bool do
+    Option.is_some(authorized(policy(), variant(name)))
+  end
+
+  -- The token verifies, so only the GitHub rule under test can turn it away.
+  pfn malformed(name : String) : Bool do
+    Option.is_some(claims(OidcFixtures.token(name))) && Option.is_none(variant(name))
+  end
+
+  -- The identity is well formed, so only the policy can refuse it.
+  pfn refused(name : String) : Bool do
+    Option.is_some(variant(name)) && !permits(name)
+  end
+
+  describe "GitHub identity" do
+    test "rejects malformed or missing claims" do
+      assert malformed("job_ref_number")
+      assert malformed("id_zero")
+      assert malformed("id_leading_zero")
+      assert malformed("id_number")
+      assert malformed("id_over")
+      assert malformed("sha_upper")
+      assert malformed("sha_short")
+      assert malformed("attempt_zero")
+      assert malformed("no_run_id")
+      assert malformed("workflow_other_repository")
+      assert malformed("repository_no_slash")
+    end
+    test "accepts the largest ID and a missing environment" do
+      match variant("id_max") do
+      Some(found) -> do
+        assert repository_text(Oidc.GitHub.repository_of(found)) == "9007199254740991"
+      end
+      None -> assert false
+      end
+      match variant("no_environment") do
+      Some(found) -> assert Oidc.GitHub.environment(found) == None
+      None -> assert false
+      end
+    end
+    test "exposes every standard claim" do
+      match identity_of(OidcFixtures.token_a()) do
+      Some(found) -> do
+        assert Oidc.GitHub.repository(found) == "example/beacon"
+        assert repository_text(Oidc.GitHub.repository_of(found)) == "12345"
+        assert owner_text(Oidc.GitHub.owner_of(found)) == "98765"
+        assert Oidc.GitHub.workflow_ref(found) == "example/beacon/.github/workflows/release.yml@refs/heads/main"
+        assert Oidc.GitHub.job_workflow_ref(found) == None
+        assert Oidc.GitHub.run_id(found) == 123456
+        assert Oidc.GitHub.run_attempt(found) == 1
+        assert Oidc.GitHub.sha(found) == "0123456789abcdef0123456789abcdef01234567"
+        assert Oidc.GitHub.ref(found) == "refs/heads/main"
+        assert Oidc.GitHub.event_name(found) == "workflow_dispatch"
+        assert Oidc.GitHub.is_protected(found)
+        assert Oidc.GitHub.environment(found) == Some("forgepm")
+        assert Oidc.GitHub.assertion_id(found) == "synthetic-beacon-fixture"
+        assert Oidc.GitHub.expires_at(found) == 1797440300
+      end
+      None -> assert false
+      end
+    end
+    test "parses IDs canonically" do
+      assert Option.is_some(Oidc.GitHub.repository_id("1"))
+      assert Option.is_none(Oidc.GitHub.repository_id(""))
+      assert Option.is_none(Oidc.GitHub.repository_id("+1"))
+      assert Option.is_none(Oidc.GitHub.repository_id("1 "))
+      assert Option.is_none(Oidc.GitHub.owner_id("0"))
+      assert Option.is_none(Oidc.GitHub.owner_id("00000000000000001"))
+      match Oidc.GitHub.owner_id("9007199254740991") do
+      Some(id) -> assert owner_text(id) == "9007199254740991"
+      None -> assert false
+      end
+      assert Option.is_none(Oidc.GitHub.owner_id("99999999999999999999"))
+    end
+  end
+
+  describe "GitHub publishing policy" do
+    test "authorizes the enrolled run" do
+      assert Option.is_some(authorized(policy(), identity_of(OidcFixtures.token_a())))
+      assert permits("protected_bool")
+      assert permits("direct_explicit")
+    end
+    test "refuses a run that breaks any one rule" do
+      assert refused("other_repository")
+      assert refused("other_owner")
+      assert refused("push_event")
+      assert refused("other_branch")
+      assert refused("unprotected")
+      assert refused("other_workflow")
+      assert refused("reusable")
+      assert refused("no_environment")
+      assert refused("other_environment")
+    end
+    test "an empty policy environment never matches" do
+      assert Option.is_none(authorized(policy_with(""), variant("no_environment")))
+    end
+    test "audit fields name the run" do
+      match authorized(policy(), identity_of(OidcFixtures.token_a())) do
+      Some(run) -> do
+        assert audit(run) == [("repository", "example/beacon"), ("run_id", "123456"), ("run_attempt", "1"), ("sha", "0123456789abcdef0123456789abcdef01234567")]
+      end
+      None -> assert false
+      end
+    end
+  end
+
+end

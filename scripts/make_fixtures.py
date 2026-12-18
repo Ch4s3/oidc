@@ -42,8 +42,42 @@ STANDARD = {
 }
 
 # Name -> claim changes; None removes the claim. All are signed by key-a.
+WORKFLOW_REF = STANDARD["workflow_ref"]
 VARIANTS = {
     "other_repository": {"repository_id": "12346"},
+    "other_owner": {"repository_owner_id": "98766"},
+    "push_event": {"event_name": "push"},
+    # Only the ref moves, so the branch rule is the one that must refuse it.
+    "other_branch": {"ref": "refs/heads/dev"},
+    "unprotected": {"ref_protected": "false"},
+    "protected_bool": {"ref_protected": True},
+    "other_workflow": {
+        "workflow_ref": "example/beacon/.github/workflows/other.yml@refs/heads/main",
+    },
+    "reusable": {
+        "job_workflow_ref": "example/shared/.github/workflows/publish.yml@refs/heads/main",
+    },
+    "direct_explicit": {"job_workflow_ref": WORKFLOW_REF},
+    "job_ref_number": {"job_workflow_ref": 7},
+    "no_environment": {"environment": None},
+    "other_environment": {"environment": "staging"},
+    "id_zero": {"repository_id": "0"},
+    "id_leading_zero": {"repository_id": "012345"},
+    "id_number": {"repository_id": 12345},
+    "id_max": {"repository_id": "9007199254740991"},
+    "id_over": {"repository_id": "9007199254740992"},
+    "sha_upper": {"sha": "0123456789ABCDEF0123456789ABCDEF01234567"},
+    "sha_short": {"sha": "0123456789abcdef0123456789abcdef0123456"},
+    "attempt_zero": {"run_attempt": "0"},
+    "no_run_id": {"run_id": None},
+    "workflow_other_repository": {
+        "workflow_ref": "example/other/.github/workflows/release.yml@refs/heads/main",
+    },
+    # The workflow ref follows the repository, so only the missing slash is wrong.
+    "repository_no_slash": {
+        "repository": "beacon",
+        "workflow_ref": "beacon/.github/workflows/release.yml@refs/heads/main",
+    },
 }
 
 

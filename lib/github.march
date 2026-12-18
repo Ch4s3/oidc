@@ -1,0 +1,369 @@
+mod Oidc.GitHub do
+
+  -- Distinct types so a policy cannot take a repository ID where an owner ID belongs.
+  opaque type RepositoryId = RepositoryId(Int)
+
+  opaque type OwnerId = OwnerId(Int)
+
+  ptype Fields = {
+    repository : String,
+    repository_id : RepositoryId,
+    owner_id : OwnerId,
+    workflow_ref : String,
+    job_workflow_ref : Option(String),
+    run_id : Int,
+    run_attempt : Int,
+    sha : String,
+    ref : String,
+    event_name : String,
+    protected : Bool,
+    environment : Option(String),
+    assertion_id : String,
+    expires_at : Int
+  }
+
+  -- Only `identity` builds one, so holding an Identity means its token was verified.
+  opaque type Identity = Identity(Fields)
+
+  opaque type Run = Run(String, Int, Int, String)
+
+  type Policy = {
+    repository_id : RepositoryId,
+    owner_id : OwnerId,
+    workflow : String,
+    branch : String,
+    environment : String
+  }
+
+  pfn digits(text : String, at : Int, total : Int) : Option(Int) do
+    let ch = string_byte_at(text, at)
+    if ch < 0 do
+      Some(total)
+    else
+      if ch >= 48 && ch <= 57 do
+        digits(text, at + 1, total * 10 + (ch - 48))
+      else
+        None
+      end
+    end
+  end
+
+  -- GitHub's numeric IDs fit in a JSON-safe integer; at most 16 digits keeps the sum from overflowing.
+  pfn decimal(text : String) : Option(Int) do
+    let size = String.byte_size(text)
+    if size > 0 && size <= 16 && string_byte_at(text, 0) != 48 do
+      match digits(text, 0, 0) do
+      Some(n) -> if n >= 1 && n <= 9007199254740991 do Some(n) else None end
+      None -> None
+      end
+    else
+      None
+    end
+  end
+
+  doc """Read a repository ID in canonical decimal, from 1 to 9,007,199,254,740,991."""
+  fn repository_id(text : String) : Option(RepositoryId) do
+    Option.map(decimal(text), fn n -> RepositoryId(n))
+  end
+
+  doc """Read an owner ID in canonical decimal, from 1 to 9,007,199,254,740,991."""
+  fn owner_id(text : String) : Option(OwnerId) do
+    Option.map(decimal(text), fn n -> OwnerId(n))
+  end
+
+  doc """The canonical decimal text of a repository ID."""
+  fn repository_id_text(id : RepositoryId) : String do
+    match id do
+    RepositoryId(n) -> int_to_string(n)
+    end
+  end
+
+  doc """The canonical decimal text of an owner ID."""
+  fn owner_id_text(id : OwnerId) : String do
+    match id do
+    OwnerId(n) -> int_to_string(n)
+    end
+  end
+
+  pfn bounded(text : String, limit : Int) : Bool do
+    text != "" && String.byte_size(text) <= limit
+  end
+
+  pfn bounded_claim(claims : Oidc.VerifiedClaims, name : String, limit : Int) : Option(String) do
+    match Oidc.text(claims, name) do
+    Some(value) -> if bounded(value, limit) do Some(value) else None end
+    None -> None
+    end
+  end
+
+  pfn repository_name(text : String) : Bool do
+    match String.split(text, "/") do
+    Cons(owner, Cons(name, Nil)) -> owner != "" && name != "" && String.byte_size(text) <= 255
+    _ -> false
+    end
+  end
+
+  -- `<repository>/.github/workflows/<file>@<ref>`, naming the token's own repository.
+  pfn workflow_of(repository : String, workflow_ref : String) : Bool do
+    let prefix = repository ++ "/.github/workflows/"
+    if String.starts_with(workflow_ref, prefix) do
+      do
+        let size = String.byte_size(prefix)
+        let rest =
+          String.slice_bytes(
+            workflow_ref,
+            size,
+            String.byte_size(workflow_ref) - size
+          )
+        match String.split_first(rest, "@") do
+        Some((file, ref)) -> file != "" && ref != ""
+        None -> false
+        end
+      end
+    else
+      false
+    end
+  end
+
+  pfn sha_digits(text : String, at : Int) : Bool do
+    let ch = string_byte_at(text, at)
+    if ch < 0 do
+      true
+    else
+      if ch >= 48 && ch <= 57 || ch >= 97 && ch <= 102 do
+        sha_digits(text, at + 1)
+      else
+        false
+      end
+    end
+  end
+
+  pfn commit_sha(text : String) : Bool do
+    String.byte_size(text) == 40 && sha_digits(text, 0)
+  end
+
+  -- Absent is fine; present but not a string is malformed. Outer None means malformed.
+  pfn optional_text(claims : Oidc.VerifiedClaims, name : String) : Option(Option(String)) do
+    match Oidc.value(claims, name) do
+    None -> Some(None)
+    Some(Json.Str(value)) -> Some(Some(value))
+    _ -> None
+    end
+  end
+
+  pfn protected_ref(claims : Oidc.VerifiedClaims) : Bool do
+    match Oidc.value(claims, "ref_protected") do
+    Some(Json.Bool(true)) | Some(Json.Str("true")) -> true
+    _ -> false
+    end
+  end
+
+  pfn decimal_claim(claims : Oidc.VerifiedClaims, name : String) : Option(Int) do
+    match Oidc.text(claims, name) do
+    Some(text) -> decimal(text)
+    None -> None
+    end
+  end
+
+  pfn repository_claim(claims : Oidc.VerifiedClaims) : Option(String) do
+    match Oidc.text(claims, "repository") do
+    Some(name) -> if repository_name(name) do Some(name) else None end
+    None -> None
+    end
+  end
+
+  pfn sha_claim(claims : Oidc.VerifiedClaims) : Option(String) do
+    match Oidc.text(claims, "sha") do
+    Some(sha) -> if commit_sha(sha) do Some(sha) else None end
+    None -> None
+    end
+  end
+
+  doc """Read the GitHub Actions claims of a verified token into an Identity, or None if any required claim is absent or malformed."""
+  fn identity(claims : Oidc.VerifiedClaims) : Option(Identity) do
+    let repository = repository_claim(claims)
+    let workflow_ref = Oidc.text(claims, "workflow_ref")
+    let ids =
+      (decimal_claim(claims, "repository_id"), decimal_claim(claims, "repository_owner_id"), decimal_claim(claims, "run_id"), decimal_claim(claims, "run_attempt"))
+    let names =
+      (bounded_claim(claims, "ref", 512), bounded_claim(claims, "event_name", 512), sha_claim(claims), Oidc.text(claims, "jti"))
+    let optional =
+      (optional_text(claims, "job_workflow_ref"), optional_text(claims, "environment"))
+    match (repository, workflow_ref, ids, names, optional) do
+    (Some(name), Some(workflow), (Some(repository_number), Some(owner_number), Some(run), Some(attempt)), (Some(ref), Some(event), Some(sha), Some(jti)), (Some(job), Some(environment))) -> do
+      if workflow_of(name, workflow) do
+        Some(
+          Identity(
+            {
+              repository: name,
+              repository_id: RepositoryId(repository_number),
+              owner_id: OwnerId(owner_number),
+              workflow_ref: workflow,
+              job_workflow_ref: job,
+              run_id: run,
+              run_attempt: attempt,
+              sha: sha,
+              ref: ref,
+              event_name: event,
+              protected: protected_ref(claims),
+              environment: environment,
+              assertion_id: jti,
+              expires_at: Oidc.expires_at(claims)
+            }
+          )
+        )
+      else
+        None
+      end
+    end
+    _ -> None
+    end
+  end
+
+  pfn fields(identity : Identity) : Fields do
+    match identity do
+    Identity(found) -> found
+    end
+  end
+
+  doc """The `owner/name` repository claim."""
+  fn repository(identity : Identity) : String do
+    let found = fields(identity)
+    found.repository
+  end
+
+  doc """The immutable repository ID."""
+  fn repository_of(identity : Identity) : RepositoryId do
+    let found = fields(identity)
+    found.repository_id
+  end
+
+  doc """The immutable repository owner ID."""
+  fn owner_of(identity : Identity) : OwnerId do
+    let found = fields(identity)
+    found.owner_id
+  end
+
+  doc """The workflow file and ref that started the run."""
+  fn workflow_ref(identity : Identity) : String do
+    let found = fields(identity)
+    found.workflow_ref
+  end
+
+  doc """The workflow file the job came from, when GitHub sent one."""
+  fn job_workflow_ref(identity : Identity) : Option(String) do
+    let found = fields(identity)
+    found.job_workflow_ref
+  end
+
+  doc """The workflow run ID."""
+  fn run_id(identity : Identity) : Int do
+    let found = fields(identity)
+    found.run_id
+  end
+
+  doc """The attempt number of the run, from 1."""
+  fn run_attempt(identity : Identity) : Int do
+    let found = fields(identity)
+    found.run_attempt
+  end
+
+  doc """The 40-character lowercase commit SHA."""
+  fn sha(identity : Identity) : String do
+    let found = fields(identity)
+    found.sha
+  end
+
+  doc """The git ref the run is on."""
+  fn ref(identity : Identity) : String do
+    let found = fields(identity)
+    found.ref
+  end
+
+  doc """The event that started the run."""
+  fn event_name(identity : Identity) : String do
+    let found = fields(identity)
+    found.event_name
+  end
+
+  doc """True only when GitHub marked the ref protected."""
+  fn is_protected(identity : Identity) : Bool do
+    let found = fields(identity)
+    found.protected
+  end
+
+  doc """The deployment environment, if the job has one."""
+  fn environment(identity : Identity) : Option(String) do
+    let found = fields(identity)
+    found.environment
+  end
+
+  doc """The token's `jti`, for replay prevention."""
+  fn assertion_id(identity : Identity) : String do
+    let found = fields(identity)
+    found.assertion_id
+  end
+
+  doc """Unix expiry of the token, in seconds, for replay prevention."""
+  fn expires_at(identity : Identity) : Int do
+    let found = fields(identity)
+    found.expires_at
+  end
+
+  pfn id_number(id : RepositoryId) : Int do
+    match id do
+    RepositoryId(n) -> n
+    end
+  end
+
+  pfn owner_number(id : OwnerId) : Int do
+    match id do
+    OwnerId(n) -> n
+    end
+  end
+
+  doc """Authorize one direct, manually dispatched run of the enrolled workflow on the enrolled protected branch and environment. An empty policy environment never matches."""
+  fn authorize(policy : Policy, identity : Identity) : Option(Run) do
+    let found = fields(identity)
+    let branch_ref = "refs/heads/" ++ policy.branch
+    let direct =
+      match found.job_workflow_ref do
+      None -> true
+      Some(job) -> job == found.workflow_ref
+      end
+    let environment = policy.environment != "" && found.environment == Some(policy.environment)
+    let allowed =
+      Oidc.GitHub.Rules.permitted(
+        id_number(found.repository_id),
+        id_number(policy.repository_id),
+        owner_number(found.owner_id),
+        owner_number(policy.owner_id),
+        found.event_name == "workflow_dispatch",
+        found.ref == branch_ref,
+        found.protected,
+        found.workflow_ref == found.repository ++ "/" ++ policy.workflow ++ "@" ++ branch_ref,
+        direct,
+        environment
+      )
+    if allowed do
+      Some(Run(found.repository, found.run_id, found.run_attempt, found.sha))
+    else
+      None
+    end
+  end
+
+  doc """Audit fields of an authorized run: repository, run_id, run_attempt and sha, in that order."""
+  fn audit_fields(run : Run) : List((String, String)) do
+    match run do
+    Run(repository, id, attempt, sha) -> do
+      [
+        ("repository", repository),
+        ("run_id", int_to_string(id)),
+        ("run_attempt", int_to_string(attempt)),
+        ("sha", sha)
+      ]
+    end
+    end
+  end
+
+end
