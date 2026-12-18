@@ -6,6 +6,7 @@ Runs the first `forge` on PATH, or the binary named by $FORGE.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -14,12 +15,68 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+ORIGIN = "https://forgepm.org"
+PACKAGE = "oidc"
+BUILD_TIMEOUT = 600
+RUN_TIMEOUT = 60
+NETWORK_TIMEOUT = 30
+DOWNLOAD_LIMIT = 16 * 1024 * 1024
 
-def run(command, cwd):
+
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+http = urllib.request.build_opener(RejectRedirect())
+
+
+def run(command, cwd, timeout):
     print("+", " ".join(command), flush=True)
-    return subprocess.run(command, cwd=cwd, check=False, capture_output=True, text=True)
+    try:
+        return subprocess.run(
+            command, cwd=cwd, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"{command[-1]} did not finish within {timeout} s")
+
+
+def fetch(path):
+    request = urllib.request.Request(ORIGIN + path, headers={"User-Agent": "oidc-release-check"})
+    try:
+        with http.open(request, timeout=NETWORK_TIMEOUT) as response:
+            data = response.read(DOWNLOAD_LIMIT + 1)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Could not fetch {path}: {error}")
+    if len(data) > DOWNLOAD_LIMIT:
+        sys.exit(f"{path} exceeded the size limit")
+    return data
+
+
+def published_checksum(version):
+    """Download the release and return its SHA-256, which must equal the metadata's."""
+    route = f"/api/v1/packages/{PACKAGE}/releases/{version}"
+    try:
+        expected = json.loads(fetch(route)).get("checksum")
+    except (ValueError, AttributeError):
+        sys.exit("The release metadata is not a JSON object")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        sys.exit("The release metadata has no usable checksum")
+    actual = hashlib.sha256(fetch(route + "/download")).hexdigest()
+    if actual != expected.lower():
+        sys.exit(f"The downloaded archive's SHA-256 {actual} differs from the metadata's {expected}")
+    return actual
+
+
+def check_lock(app, checksum):
+    lock = (app / "forge.lock").read_text() if (app / "forge.lock").is_file() else ""
+    recorded = re.findall(r"[0-9a-fA-F]{64}", lock)
+    if checksum not in [r.lower() for r in recorded]:
+        sys.exit("forge.lock does not record the published checksum")
 
 
 def show(result):
@@ -70,22 +127,25 @@ def main():
         else:
             if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
                 sys.exit("--version must look like X.Y.Z")
+            checksum = published_checksum(args.version)
             dependency = f'registry = "forge", version = "{args.version}"'
         app = work / "app"
         shutil.copytree(args.example, app, ignore=shutil.ignore_patterns(".march", ".forge"))
         rewrite_dependency(app / "forge.toml", dependency)
 
         for step in ("deps", "build"):
-            result = run([forge, step], app)
+            result = run([forge, step], app, BUILD_TIMEOUT)
             show(result)
             if result.returncode:
                 sys.exit(f"forge {step} failed")
+            if step == "deps" and args.version:
+                check_lock(app, checksum)
         built = re.findall(r"^built: (.+)$", result.stdout, re.MULTILINE)
         if len(built) != 1:
             sys.exit("forge build did not report one built binary")
         if args.build_only:
             return
-        result = run([built[0]], app)
+        result = run([built[0]], app, RUN_TIMEOUT)
         show(result)
         if result.returncode:
             sys.exit(f"The example exited with status {result.returncode}")
