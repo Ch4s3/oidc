@@ -39,6 +39,10 @@ jobs:
           echo "$HOME/.march/bin" >> "$GITHUB_PATH"
       - name: Check formatting
         run: forge format --check
+      - name: Check example formatting
+        run: |
+          (cd examples/verify_fixture && forge format --check)
+          (cd examples/github_keys && forge format --check)
       - name: Check
         run: forge check
       - name: Test
@@ -54,3 +58,9 @@ jobs:
         run: python3 .github/scripts/archive.py "$RUNNER_TEMP/oidc.tar.gz" HEAD
       - name: Build and run a clean consumer
         run: python3 .github/scripts/check_consumer.py examples/verify_fixture --archive "$RUNNER_TEMP/oidc.tar.gz"
+      - name: Build the live GitHub keys example as a consumer
+        run: python3 .github/scripts/check_consumer.py examples/github_keys --archive "$RUNNER_TEMP/oidc.tar.gz" --build-only
+      # Fetches GitHub's real keys, so a GitHub outage must not block a merge.
+      - name: Run the live GitHub keys example
+        continue-on-error: true
+        run: python3 .github/scripts/check_consumer.py examples/github_keys --archive "$RUNNER_TEMP/oidc.tar.gz"

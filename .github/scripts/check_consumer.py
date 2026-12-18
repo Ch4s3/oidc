@@ -1,7 +1,6 @@
 """Build and run an example app against OIDC as a clean consumer would receive it.
 
-    check_consumer.py EXAMPLE --archive FILE
-    check_consumer.py EXAMPLE --version X.Y.Z [--build-only]
+    check_consumer.py EXAMPLE (--archive FILE | --version X.Y.Z) [--build-only]
 
 Runs the first `forge` on PATH, or the binary named by $FORGE.
 """
@@ -62,8 +61,6 @@ def main():
     forge = os.environ.get("FORGE") or shutil.which("forge")
     if not forge:
         sys.exit("forge is not on PATH and FORGE is not set")
-    if args.build_only and args.archive:
-        sys.exit("--build-only applies to --version")
 
     with tempfile.TemporaryDirectory(prefix="oidc-consumer-") as work:
         work = Path(work)
