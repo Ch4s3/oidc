@@ -2,7 +2,7 @@
 
 Verify GitHub Actions identity tokens in a native March application. The library checks the RS256 signature with OpenSSL, the issuer, the audience and the time window. It can fetch and cache GitHub's signing keys. It turns verified claims into a typed identity that a policy can accept or deny.
 
-It supports March v0.10.0 and commit cb87e37eac47481bbcc2201de72ab683a99d0d7c. CI builds and tests both on Linux x86-64 and macOS arm64. Other versions are not tested.
+It supports March v0.10.0 and commit cb87e37eac47481bbcc2201de72ab683a99d0d7c. CI builds and tests with March v0.10.0 on Linux x86-64 and macOS arm64. Commit cb87e37 is checked by hand before each release. Other versions are not tested.
 
 ## Install
 
