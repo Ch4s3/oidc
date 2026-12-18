@@ -1,6 +1,6 @@
 """Check Oidc.Https against a local TLS server: framing, redirects, time and size limits, trust.
 
-    python3 test/https/run.py [--race]
+    python3 test/https/run.py [--race] [--race-one]
 
 Runs the first `forge` on PATH, or the binary named by $FORGE. Needs `openssl` on PATH. Builds
 test/https/probe, makes a throwaway CA and certificates in a temporary directory, serves them
@@ -12,6 +12,10 @@ never stalls CI. The servers are threads of this process and die with it.
 it hangs at March v0.10.0 and cb87e37: scheduler threads wait forever on an OpenSSL rwlock taken
 inside March's own TLS (SSL_CTX_new), a runtime fault this library cannot fix. CI runs it on Linux
 only. The row's hard timeout turns the hang into a failure.
+
+`--race-one` adds the production pattern: one fetch, as for a single key refresh, with 16
+concurrent RS256 checks, 20 times. It hangs on macOS too: 4 of 20 runs at v0.10.0, with the fetch
+in SSL_CTX_new and the checks all waiting on the same OpenSSL lock. CI runs it on Linux only.
 
 The memory row reads the probe's own peak resident size (System.mem_peak_bytes, getrusage on
 both macOS and Linux). For a second opinion on macOS, `ps -o rss= -p PID` against a running
@@ -246,7 +250,10 @@ def run_probe(probe, args, env, limit_s):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--race", action="store_true", help="add the concurrency row")
-    race = parser.parse_args().race
+    parser.add_argument(
+        "--race-one", action="store_true", help="add the row of one fetch with 16 RS256 checks"
+    )
+    options = parser.parse_args()
     forge = os.environ.get("FORGE") or shutil.which("forge")
     if not forge:
         sys.exit("forge is not on PATH and FORGE is not set")
@@ -294,10 +301,15 @@ def main():
             ("leak: 500 requests", (["leak", str(main_server.port), "500"], trusted),
              r"rss 50 (\d+)\nrss 500 (\d+)\nfailures 0", 120, None),
         ]
-        if race:
+        if options.race:
             rows.append(
                 ("16 fetches with 16 RS256 checks, 20 rounds",
                  (["race", str(main_server.port), "20"], trusted), "rounds 20 of 20", 60, None)
+            )
+        if options.race_one:
+            rows.append(
+                ("1 fetch with 16 RS256 checks, 20 rounds",
+                 (["race-one", str(main_server.port), "20"], trusted), "rounds 20 of 20", 60, None)
             )
 
         try:

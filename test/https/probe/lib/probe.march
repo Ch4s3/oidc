@@ -2,6 +2,8 @@
 --   probe get PORT PATH     one request with 5,000 ms: "ok STATUS BYTES" or "error"
 --   probe leak PORT COUNT   COUNT requests to /keys, then the peak resident size after 50 and COUNT
 --   probe race PORT ROUNDS  per round, 16 requests and 16 RS256 checks at once
+--   probe race-one PORT ROUNDS  per round, 1 request and 16 RS256 checks at once, as when one
+--                           refresh runs while other requests verify
 mod HttpsProbe do
 
   needs IO.Foreign, IO.Console, IO.Process, IO.NetConnect, IO.NetConnect.TLS, IO.Spawn
@@ -28,7 +30,9 @@ mod HttpsProbe do
 
   pfn usage() do
     Authority.must(
-      IO.warn("usage: probe get PORT PATH | leak PORT COUNT | race PORT ROUNDS")
+      IO.warn(
+        "usage: probe get PORT PATH | leak PORT COUNT | race[-one] PORT ROUNDS"
+      )
     )
     Authority.must(Process.exit(2))
     panic("unreachable")
@@ -98,11 +102,11 @@ mod HttpsProbe do
   end
 
   -- True when every task of one round finished and succeeded.
-  pfn round(port : Int) : Bool do
+  pfn round(port : Int, fetches : Int) : Bool do
     let tasks =
-      List.flat_map(
-        List.range(0, 16),
-        fn _ -> [request_task(port), check_task()]
+      List.append(
+        List.map(List.range(0, fetches), fn _ -> request_task(port)),
+        List.map(List.range(0, 16), fn _ -> check_task())
       )
     List.all(
       List.map(tasks, fn task -> Result.unwrap_or(Task.await(task), false)),
@@ -110,8 +114,11 @@ mod HttpsProbe do
     )
   end
 
-  pfn race(port : Int, rounds : Int) : () do
-    let passed = List.length(List.filter(List.range(0, rounds), fn _ -> round(port)))
+  pfn race(port : Int, rounds : Int, fetches : Int) : () do
+    let passed =
+      List.length(
+        List.filter(List.range(0, rounds), fn _ -> round(port, fetches))
+      )
     Authority.must(
       println(
         "rounds " ++ int_to_string(passed) ++ " of " ++ int_to_string(rounds)
@@ -123,7 +130,8 @@ mod HttpsProbe do
     match Authority.must(Process.argv()) do
     Cons(_, Cons("get", Cons(port, Cons(path, Nil)))) -> get(number(port), path)
     Cons(_, Cons("leak", Cons(port, Cons(count, Nil)))) -> leak(number(port), number(count))
-    Cons(_, Cons("race", Cons(port, Cons(rounds, Nil)))) -> race(number(port), number(rounds))
+    Cons(_, Cons("race", Cons(port, Cons(rounds, Nil)))) -> race(number(port), number(rounds), 16)
+    Cons(_, Cons("race-one", Cons(port, Cons(rounds, Nil)))) -> race(number(port), number(rounds), 1)
     _ -> usage()
     end
   end
