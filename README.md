@@ -21,7 +21,7 @@ dependencies = ["oidc"]
 | `IO.Foreign` | RS256 verification in native code |
 | `IO.Clock` | Token times |
 | `IO.Mut("<cache name>")` | The in-memory key cache. The name is the one you pass to `Oidc.Keys.open`. |
-| `IO.NetConnect` | Fetching keys |
+| `IO.NetConnect` | Fetching keys. Scope it to the hosts the library may reach, for example `IO.NetConnect("token.actions.githubusercontent.com:443")` for `Oidc.Source.github()`. A discovered source also needs the host of the `jwks_uri` its metadata names. |
 | `IO.NetConnect.TLS` | The HTTPS connection |
 
 If you only call `Oidc.check` with a key set you fetched yourself, `IO.Foreign` is enough.
@@ -43,11 +43,12 @@ March's own runtime needs the zlib, brotli, zstd and blake3 packages. The librar
 
 ## Fetch and cache GitHub's keys
 
-This is the whole of `examples/github_keys`. It opens a cache named `example:github-keys`, fetches GitHub's keys and counts them:
+This is the whole of `examples/github_keys`. It opens a cache named `example:github-keys`, fetches GitHub's keys, checks that a token signed by a key GitHub does not publish is denied, and counts the keys:
 
 ```march
--- Fetches GitHub's real signing keys once and counts them. CI builds this on every change but does
--- not let a GitHub outage block a merge, so it runs separately and may fail.
+-- Fetches GitHub's real signing keys, checks that a token signed by a key GitHub does not publish is
+-- denied, and counts the keys. CI builds this on every change but does not let a GitHub outage block
+-- a merge, so it runs separately and may fail.
 mod GithubKeys do
 
   needs IO.Foreign, IO.Clock, IO.Mut("example:github-keys"), IO.NetConnect, IO.NetConnect.TLS, IO.Console, IO.Process
@@ -56,9 +57,14 @@ mod GithubKeys do
     Result.map(Oidc.key_set(document), fn entries -> List.length(entries))
   end
 
-  -- `main` has no `needs` bound of its own. March v0.10.0 refuses a bound on a function that calls
-  -- `Oidc.Keys.open`, because the cache holds functions it cannot trace. The module's `needs` and
-  -- the grants in forge.toml still limit what the program can do.
+  -- The fixture token from examples/verify_fixture. Its key, `fixture-key`, is not one of GitHub's.
+  pfn foreign_token() do
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9.qc--nITM4FPTysT6oy9hW0cA8c-woAZuz07TNJbh-Si5ZNcEGrIex2xmx-rEXgPIphYpdvZ2s1o9U1bAaAJHZS5oBD8JhWSR81a2B9_PG2FYCibf_wxL9L2svJsq2GCU3PNXLgjDWMmtclUKUqdLcl8tbjzgI2nRmb3x-W0qDP5nDQ4EZ0mUECvFcuCjwhUlRq1yjzqTSFKV15p466SIBbEJ266KavDRwiXtL0PuSOKd_TIlrKJmN6K6NOHtW1MwvkqO6xiv10oQ4wKOc5Yg3yFc8ItNB00fYBnecGnyv7874ukkngQ6ZbgMmcTAAFE8bTWDnpzY05hpYWLYs2NgfQ"
+  end
+
+  -- `main` has no `needs` bound of its own. March refuses a bound on any function that calls
+  -- `Oidc.Keys.open`, `check` or `with_keys`, because the cache holds functions it cannot trace.
+  -- The module's `needs` and the grants in forge.toml still limit what the program can do.
   fn main() : () do
     match Oidc.Keys.open(
       "example:github-keys",
@@ -66,9 +72,16 @@ mod GithubKeys do
       Oidc.Keys.defaults()
     ) do
     Ok(cache) -> do
-      match Oidc.Keys.with_keys(cache, count_keys) do
-      Ok(count) -> report(count)
-      Err(_) -> fail()
+      -- On a cold cache this fetches the keys and reads the wall clock, then denies the token.
+      -- `Unavailable` here would mean the fetch or the clock failed.
+      match Oidc.Keys.check(cache, foreign_token(), "https://forgepm.org") do
+      Err(Denied) -> do
+        match Oidc.Keys.with_keys(cache, count_keys) do
+        Ok(count) -> report(count)
+        Err(_) -> fail()
+        end
+      end
+      _ -> fail()
       end
     end
     Err(_) -> fail()
@@ -89,9 +102,9 @@ mod GithubKeys do
 end
 ```
 
-It prints `fetched <n> GitHub signing keys`, or exits 1 if it cannot. CI builds it on every change and runs it without letting a GitHub outage block a merge.
+It prints `fetched <n> GitHub signing keys`, or exits 1 if it cannot fetch them or the token is not denied. CI builds it on every change and runs it without letting a GitHub outage block a merge.
 
-`main` has no `needs` bound of its own. At March v0.10.0, `forge check` refuses a bound on a function that calls `Oidc.Keys.open`, because the cache holds functions that the capability analysis cannot trace. The module's `needs` and the grants in `forge.toml` still limit what the program can do. The scoped `IO.Mut("example:github-keys")` grant is enforced: opening a cache under another name returns `StoreUnavailable`.
+`main` has no `needs` bound of its own. At both supported March versions, `forge check` refuses a `needs` bound on any function that calls `Oidc.Keys.open`, `Oidc.Keys.check` or `Oidc.Keys.with_keys`, because the cache holds functions that the capability analysis cannot trace. The error is `cap_bound`: the body "invokes a function value whose origin the capability analysis cannot trace". This also holds when the call is inside a lambda that the bounded function passes on. A helper that is polymorphic in its capabilities, such as `fn run(f : () -> Result(a, String) needs c) : Result(a, String) needs c`, can run such a lambda if the function that writes the lambda has no bound. Such a function must either have no `needs` bound or be bounded by `needs IO`, which in turn requires `needs IO` on its module. The module's `needs` and the grants in `forge.toml` are still enforced either way. The scoped `IO.Mut("example:github-keys")` grant is enforced: opening a cache under another name returns `StoreUnavailable`.
 
 To verify a token against a cache, call `Oidc.Keys.check(cache, token, audience)`. It returns the verified claims, `Denied` or `Unavailable`. `Oidc.Keys.with_keys(cache, verify)` runs your own check against the current key set, as the example does.
 
@@ -200,8 +213,8 @@ Only tested: the native RS256 check, JSON and base64 parsing, that the right cla
 
 ## Known limitations
 
-- **macOS and concurrent fetches.** On macOS, concurrent HTTPS fetches can hang inside March's own TLS runtime. An OpenSSL lock loses a wakeup when the runtime's preemption signal interrupts it. The library serialises its own RS256 verifications to avoid this there. It cannot fix the fetch case. A fix belongs to March. Your own code that makes concurrent TLS connections is exposed to it. CI runs the concurrent fetch test on Linux only.
-- **DNS.** Resolving the host has no deadline, and uses IPv4 addresses only, at both supported March versions. A slow resolver can make a fetch run past its 5 seconds. A caller waiting on a refresh is still bounded by the 10-second limit.
+- **macOS: a key refresh while other requests verify can hang.** On macOS, an HTTPS fetch through March's own TLS runtime can hang when it runs at the same time as RS256 verifications or other fetches. The fetch (in `SSL_CTX_new`) and the verifications all wait forever on one OpenSSL lock, which loses a wakeup when the runtime's preemption signal interrupts it. One fetch with 16 concurrent verifications, 20 rounds per run, hung in 4 of 20 runs at March v0.10.0. So a key refresh while other requests verify tokens can hang that refresh and those requests. Serialising the library's own verifications, which it does, does not prevent this. A fix belongs to March. Your own code that makes TLS connections alongside verifications or other connections is exposed too. CI runs the concurrency tests on Linux only.
+- **DNS.** Resolving the host has no deadline, and uses IPv4 addresses only, at both supported March versions. A slow resolver can make a fetch run past its 5 seconds. The request that is doing the refresh is not bounded while it resolves the host. Only requests waiting on that refresh are bounded, by the 10-second limit.
 - **Plain HTTP is refused.** There is no development option for a local provider yet.
 
 ## Contributing
@@ -223,7 +236,7 @@ forge format --check
 forge check
 forge test
 python3 test/https/run.py
-python3 test/https/run.py --race   # Linux only
+python3 test/https/run.py --race --race-one   # Linux only
 ```
 
 Also run `forge format --check` inside `examples/verify_fixture` and `examples/github_keys`. `.github/scripts/archive.py` builds the release archive. `.github/scripts/check_consumer.py` builds an example against it, as a clean consumer would.
