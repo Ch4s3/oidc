@@ -1,0 +1,12 @@
+[package]
+name = "github_keys"
+version = "0.1.0"
+type = "app"
+entrypoint = "lib/github_keys.march"
+description = "Fetches GitHub's live Actions signing keys through the OIDC package's cache"
+
+[deps]
+oidc = { path = "../..", grant = ["IO.Foreign", "IO.Clock", "IO.Mut(\"example:github-keys\")", "IO.NetConnect", "IO.NetConnect.TLS"] }
+
+[ffi]
+dependencies = ["oidc"]

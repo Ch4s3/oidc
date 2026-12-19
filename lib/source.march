@@ -1,0 +1,317 @@
+mod Oidc.Source do
+
+  needs IO.Foreign
+
+  -- A place to fetch from. `path` includes any query. Only this module's functions check these
+  -- fields: a record built by hand has not been checked.
+  type Url = { host : String, port : Int, path : String }
+
+  type ConfigError = InvalidIssuer | InvalidKeysUrl
+
+  -- Where an issuer's signing keys come from, with the issuer they must belong to.
+  opaque type Source = Pinned(String, Url) | Discovered(String, Url)
+
+  -- Everything below decides what the HTTPS client may write into a request, so it accepts a
+  -- small fixed grammar by hand. A general URL parser would fold a bad port or a backslash
+  -- into the host.
+
+  pfn is_digit(ch : Int) : Bool do
+    ch >= 48 && ch <= 57
+  end
+
+  pfn is_name_char(ch : Int) : Bool do
+    is_digit(ch) || ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch == 46 || ch == 45
+  end
+
+  -- Printable ASCII with no space, backslash, '@' or '#'. This also rules out line breaks, so a
+  -- URL can never add a header or a second request line.
+  pfn is_url_char(ch : Int) : Bool do
+    ch >= 33 && ch <= 126 && ch != 92 && ch != 64 && ch != 35
+  end
+
+  pfn all_url_chars(source : String, index : Int, size : Int) : Bool do
+    if index >= size do
+      true
+    else
+      is_url_char(string_byte_at(source, index)) && all_url_chars(source, index + 1, size)
+    end
+  end
+
+  pfn all_digits(source : String, index : Int, stop : Int) : Bool do
+    if index >= stop do
+      true
+    else
+      is_digit(string_byte_at(source, index)) && all_digits(source, index + 1, stop)
+    end
+  end
+
+  pfn all_name_chars(source : String, index : Int, stop : Int) : Bool do
+    if index >= stop do
+      true
+    else
+      is_name_char(string_byte_at(source, index)) && all_name_chars(source, index + 1, stop)
+    end
+  end
+
+  pfn digits_value(source : String, index : Int, stop : Int, acc : Int) : Int do
+    if index >= stop do
+      acc
+    else
+      digits_value(
+        source,
+        index + 1,
+        stop,
+        acc * 10 + string_byte_at(source, index) - 48
+      )
+    end
+  end
+
+  -- First index in [index, stop) holding one of the two bytes, or stop.
+  pfn find_either(source : String, index : Int, stop : Int, a : Int, b : Int) : Int do
+    if index >= stop do
+      stop
+    else
+      do
+        let ch = string_byte_at(source, index)
+        if ch == a || ch == b do
+          index
+        else
+          find_either(source, index + 1, stop, a, b)
+        end
+      end
+    end
+  end
+
+  -- The last label of a host that a client could read as a number: all digits, or a 0x prefix.
+  -- Such hosts would be taken for IP addresses, which are refused.
+  pfn numeric_label(source : String, start : Int, stop : Int) : Bool do
+    all_digits(source, start, stop) || stop - start >= 2 && string_byte_at(source, start) == 48 && (string_byte_at(source, start + 1) == 120 || string_byte_at(source, start + 1) == 88)
+  end
+
+  -- Labels from `start`: each 1 to 63 bytes, not starting or ending with '-'. An empty label
+  -- (a leading, trailing or doubled '.') fails the length rule.
+  pfn valid_labels(source : String, start : Int, stop : Int) : Bool do
+    let end_of_label = find_either(source, start, stop, 46, 46)
+    let size = end_of_label - start
+    if size < 1 || size > 63 || string_byte_at(source, start) == 45 || string_byte_at(source, end_of_label - 1) == 45 do
+      false
+    else
+      if end_of_label >= stop do
+        !numeric_label(source, start, stop)
+      else
+        valid_labels(source, end_of_label + 1, stop)
+      end
+    end
+  end
+
+  -- A DNS name of at most 253 bytes. Letters, digits, '.' and '-' only, so percent signs and
+  -- brackets fall outside it, and IP addresses in any spelling are refused.
+  pfn valid_host(source : String, start : Int, stop : Int) : Bool do
+    stop - start >= 1 && stop - start <= 253 && all_name_chars(source, start, stop) && valid_labels(source, start, stop)
+  end
+
+  -- 1 to 5 digits worth 1 to 65535. A sign, a space or an empty port never passes.
+  pfn parse_port(source : String, start : Int, stop : Int) : Option(Int) do
+    let digits = stop - start
+    if digits >= 1 && digits <= 5 && all_digits(source, start, stop) do
+      do
+        let value = digits_value(source, start, stop, 0)
+        if value >= 1 && value <= 65535 do Some(value) else None end
+      end
+    else
+      None
+    end
+  end
+
+  pfn build_url(url : String, host_stop : Int, port : Int, path_start : Int, size : Int) : Url do
+    let path =
+      if path_start >= size do
+        "/"
+      else
+        if string_byte_at(url, path_start) == 63 do
+          "/" ++ String.slice_bytes(url, path_start, size - path_start)
+        else
+          String.slice_bytes(url, path_start, size - path_start)
+        end
+      end
+    { host: String.slice_bytes(url, 8, host_stop - 8), port: port, path: path }
+  end
+
+  -- A path starting with "//" is read by some clients as a host, so it is refused.
+  pfn doubled_slash(url : String, path_start : Int, size : Int) : Bool do
+    path_start + 1 < size && string_byte_at(url, path_start) == 47 && string_byte_at(url, path_start + 1) == 47
+  end
+
+  pfn parse_url(url : String) : Option(Url) do
+    let size = String.byte_size(url)
+    if size > 2048 || !String.starts_with(url, "https://") || !all_url_chars(url, 0, size) do
+      None
+    else
+      -- The authority ends at the first '/' or '?', and a '?' straight after the host starts the query.
+      let authority_end = find_either(url, 8, size, 47, 63)
+      let colon = find_either(url, 8, authority_end, 58, 58)
+      if doubled_slash(url, authority_end, size) do
+        None
+      else
+      if colon >= authority_end do
+        if valid_host(url, 8, authority_end) do
+          Some(build_url(url, authority_end, 443, authority_end, size))
+        else
+          None
+        end
+      else
+        if valid_host(url, 8, colon) do
+          match parse_port(url, colon + 1, authority_end) do
+          Some(port) -> Some(build_url(url, colon, port, authority_end, size))
+          None -> None
+          end
+        else
+          None
+        end
+      end
+      end
+    end
+  end
+
+  -- An issuer is an https URL with no query. Case, port and trailing slash are kept as given,
+  -- because the metadata must repeat it exactly.
+  pfn valid_issuer(issuer : String) : Bool do
+    Option.is_some(parse_url(issuer)) && !String.contains(issuer, "?")
+  end
+
+  pfn without_trailing_slash(issuer : String) : String do
+    let size = String.byte_size(issuer)
+    if String.ends_with(issuer, "/") do
+      String.slice_bytes(issuer, 0, size - 1)
+    else
+      issuer
+    end
+  end
+
+  doc """A source with a fixed key URL. The issuer must be an https URL without a query."""
+  fn pinned(issuer : String, jwks_url : String) : Result(Source, ConfigError) do
+    if !valid_issuer(issuer) do
+      Err(InvalidIssuer)
+    else
+      match parse_url(jwks_url) do
+      Some(url) -> Ok(Pinned(issuer, url))
+      None -> Err(InvalidKeysUrl)
+      end
+    end
+  end
+
+  doc """A source whose key URL comes from the issuer's discovery metadata."""
+  fn discovered(issuer : String) : Result(Source, ConfigError) do
+    if !valid_issuer(issuer) do
+      Err(InvalidIssuer)
+    else
+      match parse_url(
+        without_trailing_slash(issuer) ++ "/.well-known/openid-configuration"
+      ) do
+      Some(url) -> Ok(Discovered(issuer, url))
+      None -> Err(InvalidIssuer)
+      end
+    end
+  end
+
+  doc """GitHub Actions, pinned to its published key set."""
+  fn github() : Source do
+    Pinned(
+      Oidc.issuer(),
+      {
+        host: "token.actions.githubusercontent.com",
+        port: 443,
+        path: "/.well-known/jwks"
+      }
+    )
+  end
+
+  doc """The issuer that tokens and metadata must name."""
+  fn issuer(source : Source) : String do
+    match source do
+    Pinned(issuer, _) -> issuer
+    Discovered(issuer, _) -> issuer
+    end
+  end
+
+  -- Each part carries its length, so moving a character from one part to the next changes the result.
+  pfn part(text : String) : String do
+    String.from_int(String.byte_size(text)) ++ ":" ++ text
+  end
+
+  pfn identify(kind : String, issuer : String, url : Url) : String do
+    kind ++
+    part(issuer) ++
+    part(url.host) ++
+    part(String.from_int(url.port)) ++
+    part(url.path)
+  end
+
+  doc """A value that differs for every issuer, kind and URL, for keying caches."""
+  fn identity(source : Source) : String do
+    match source do
+    Pinned(issuer, url) -> identify("pinned", issuer, url)
+    Discovered(issuer, url) -> identify("discovered", issuer, url)
+    end
+  end
+
+  doc """The first address to fetch: the key set of a pinned source, or the metadata of a discovered one. The returned `Url` has been checked by this module; a record built by hand has not."""
+  fn first_url(source : Source) : Url do
+    match source do
+    Pinned(_, url) -> url
+    Discovered(_, url) -> url
+    end
+  end
+
+  doc """True when the key URL is fixed in the configuration, with no metadata step."""
+  fn is_pinned(source : Source) : Bool do
+    match source do
+    Pinned(_, _) -> true
+    Discovered(_, _) -> false
+    end
+  end
+
+  pfn string_member(obj : Json.JsonValue, name : String) : Option(String) do
+    match Json.get(obj, name) do
+    Some(Json.Str(value)) -> Some(value)
+    _ -> None
+    end
+  end
+
+  pfn lists_rs256(obj : Json.JsonValue) : Bool do
+    match Json.get(obj, "id_token_signing_alg_values_supported") do
+    Some(Json.Array(algs)) -> do
+      List.any(algs, fn alg ->
+        match alg do
+        Json.Str(name) -> name == "RS256"
+        _ -> false
+        end
+      )
+    end
+    _ -> false
+    end
+  end
+
+  doc """The key URL named by a discovered source's metadata, or None. A pinned source has no metadata step. The metadata must be a bounded object whose issuer equals the configured one byte for byte, that lists RS256, and whose `jwks_uri` passes the URL rules. The returned `Url` has been checked by this module; a record built by hand has not."""
+  fn keys_url(source : Source, metadata : String) : Option(Url) do
+    match source do
+    Pinned(_, _) -> None
+    Discovered(expected, _) -> do
+      match Oidc.object(metadata) do
+      Ok(obj) -> do
+        if string_member(obj, "issuer") == Some(expected) && lists_rs256(obj) do
+          match string_member(obj, "jwks_uri") do
+          Some(uri) -> parse_url(uri)
+          None -> None
+          end
+        else
+          None
+        end
+      end
+      Err(_) -> None
+      end
+    end
+    end
+  end
+
+end

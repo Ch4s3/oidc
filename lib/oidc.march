@@ -6,9 +6,9 @@ mod Oidc do
 
   type Error = Invalid | UnknownKey
 
-  ptype Assertion = Assertion(String, String, Bytes, String)
+  opaque type Assertion = Assertion(String, String, Bytes, String)
 
-  ptype VerifiedClaims = VerifiedClaims(Json.JsonValue, Epoch)
+  opaque type VerifiedClaims = VerifiedClaims(Json.JsonValue, Epoch)
 
   doc """The configured GitHub Actions issuer. Only this issuer is accepted by this profile."""
   fn issuer() : String do
@@ -170,29 +170,37 @@ mod Oidc do
     end
   end
 
+  doc """Read the entries of a JWKS document: a bounded JSON object whose "keys" member is an array of at most 32 entries. An empty array is accepted here; callers decide whether that is usable."""
+  fn key_set(source : String) : Result(List(Json.JsonValue), Error) do
+    match object(source) do
+    Ok(obj) -> do
+      match Json.get(obj, "keys") do
+      Some(Json.Array(entries)) -> if List.length(entries) > 32 do Err(Invalid) else Ok(entries) end
+      _ -> Err(Invalid)
+      end
+    end
+    Err(e) -> Err(e)
+    end
+  end
+
+  doc """True when the document is a key set that verification can search and holds at least one entry."""
+  fn usable_key_set(source : String) : Bool do
+    match key_set(source) do
+    Ok(Cons(_, _)) -> true
+    _ -> false
+    end
+  end
+
   pfn find_key(keys : String, id : String) : Result(Bytes, Error) do
-    if String.byte_size(keys) > 65536 do
-      Err(Invalid)
-    else
-      match object(keys) do
-      Ok(obj) -> do
-        match Json.get(obj, "keys") do
-        Some(Json.Array(entries)) -> do
-          if List.length(entries) > 32 do
-            Err(Invalid)
-          else
-            match List.filter(entries, fn key -> string_field(key, "kid") == Some(id)) do
-            Cons(key, Nil) -> rsa_key(key)
-            Nil -> Err(UnknownKey)
-            _ -> Err(Invalid)
-            end
-          end
-        end
-        _ -> Err(Invalid)
-        end
+    match key_set(keys) do
+    Ok(entries) -> do
+      match List.filter(entries, fn key -> string_field(key, "kid") == Some(id)) do
+      Cons(key, Nil) -> rsa_key(key)
+      Nil -> Err(UnknownKey)
+      _ -> Err(Invalid)
       end
-      Err(e) -> Err(e)
-      end
+    end
+    Err(e) -> Err(e)
     end
   end
 

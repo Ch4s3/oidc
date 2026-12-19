@@ -31,4 +31,25 @@ mod Oidc.Bounds do
     ()
   end
 
+  doc """Cache lifetime of 60 to 86400 seconds and cooldown of 10 to 300 seconds, with the lifetime longer than the cooldown."""
+  fn valid_cache(lifetime : Int, cooldown : Int) : { Bool | _ == (lifetime >= 60 && lifetime <= 86400 && cooldown >= 10 && cooldown <= 300 && lifetime > cooldown) } do
+    lifetime >= 60 && lifetime <= 86400 && cooldown >= 10 && cooldown <= 300 && lifetime > cooldown
+  end
+
+  doc """Longest a key refresh may take, and longest a request waits on one, in milliseconds."""
+  fn refresh_limit_ms() : { Int | _ == 10000 } do
+    10000
+  end
+
+  doc """Valid cache settings never allow a refresh to be retried while the last one may still be running."""
+  @[lemma]
+  fn refresh_ends_before_retry(lifetime : Int, cooldown : Int) : { Unit | !valid_cache(lifetime, cooldown) || cooldown * 1000 >= refresh_limit_ms() } do
+    ()
+  end
+
+  doc """The wall-clock times, in Unix seconds, at which a token can be judged."""
+  fn valid_epoch(time : Int) : { Bool | _ == (time >= 0 && time <= 4102444800) } do
+    time >= 0 && time <= 4102444800
+  end
+
 end

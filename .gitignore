@@ -1,3 +1,6 @@
 .forge/
 .march/
 /test/*.ll
+/examples/*/lib/*.ll
+/test/https/probe/lib/*.ll
+__pycache__/

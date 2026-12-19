@@ -1,0 +1,350 @@
+-- Sources decide where signing keys may be fetched from; the HTTPS client trusts them.
+mod SourceTest do
+
+  needs IO.Foreign
+
+  pfn refused_url(url : String) : Bool do
+    match Oidc.Source.pinned("https://id.example", url) do
+    Err(InvalidKeysUrl) -> true
+    _ -> false
+    end
+  end
+
+  pfn pinned_url(issuer : String, url : String) : Option(Oidc.Source.Url) do
+    match Oidc.Source.pinned(issuer, url) do
+    Ok(source) -> Some(Oidc.Source.first_url(source))
+    Err(_) -> None
+    end
+  end
+
+  pfn discovered_url(issuer : String) : Option(Oidc.Source.Url) do
+    match Oidc.Source.discovered(issuer) do
+    Ok(source) -> Some(Oidc.Source.first_url(source))
+    Err(_) -> None
+    end
+  end
+
+  pfn url_is(found : Option(Oidc.Source.Url), host : String, port : Int, path : String) : Bool do
+    match found do
+    Some(url) -> url.host == host && url.port == port && url.path == path
+    None -> false
+    end
+  end
+
+  pfn refused_issuer(issuer : String) : Bool do
+    match Oidc.Source.discovered(issuer) do
+    Err(InvalidIssuer) -> true
+    _ -> false
+    end
+  end
+
+  pfn identity_of(issuer : String, url : String) : String do
+    match Oidc.Source.pinned(issuer, url) do
+    Ok(source) -> Oidc.Source.identity(source)
+    Err(_) -> do
+      assert false
+      ""
+    end
+    end
+  end
+
+  pfn discovery() : Oidc.Source.Source do
+    match Oidc.Source.discovered("https://id.example") do
+    Ok(source) -> source
+    Err(_) -> do
+      assert false
+      Oidc.Source.github()
+    end
+    end
+  end
+
+  pfn metadata(issuer : String, jwks_uri : String, algs : String) : String do
+    "{\"issuer\":\"" ++
+    issuer ++
+    "\",\"jwks_uri\":\"" ++
+    jwks_uri ++
+    "\",\"id_token_signing_alg_values_supported\":" ++
+    algs ++
+    "}"
+  end
+
+  pfn good_metadata() : String do
+    metadata(
+      "https://id.example",
+      "https://keys.example/jwks",
+      "[\"ES256\",\"RS256\"]"
+    )
+  end
+
+  pfn keys_url_of(body : String) : Option(Oidc.Source.Url) do
+    Oidc.Source.keys_url(discovery(), body)
+  end
+
+  pfn refused_keys(body : String) : Bool do
+    Option.is_none(keys_url_of(body))
+  end
+
+  describe "pinned sources" do
+    test "accept an https URL with a port and a query" do
+      assert url_is(pinned_url("https://id.example", "https://keys.example:8443/k?v=1"), "keys.example", 8443, "/k?v=1")
+      assert url_is(pinned_url("https://id.example", "https://keys.example/k"), "keys.example", 443, "/k")
+      assert url_is(pinned_url("https://id.example", "https://keys.example"), "keys.example", 443, "/")
+      assert url_is(pinned_url("https://id.example", "https://keys.example?v=1"), "keys.example", 443, "/?v=1")
+      assert url_is(pinned_url("https://id.example", "https://keys.example:65535/k"), "keys.example", 65535, "/k")
+      assert url_is(pinned_url("https://id.example", "https://k-1.keys.example/k"), "k-1.keys.example", 443, "/k")
+    end
+    test "refuse the wrong scheme" do
+      assert refused_url("http://id.example/k")
+      assert refused_url("HTTPS://id.example/k")
+      assert refused_url("https:/id.example/k")
+      assert refused_url("id.example/k")
+      assert refused_url("")
+    end
+    test "refuse an empty or malformed host" do
+      assert refused_url("https:///k")
+      assert refused_url("https://")
+      assert refused_url("https://:443/k")
+      assert refused_url("https://?v=1")
+      assert refused_url("https://.id.example/k")
+      assert refused_url("https://id.example./k")
+      assert refused_url("https://-id.example/k")
+      assert refused_url("https://id.example-/k")
+      assert refused_url("https://id..example/k")
+      assert refused_url("https://id%2eexample/k")
+      assert refused_url("https://id%65.example/k")
+      assert refused_url("https://id_x.example/k")
+      assert refused_url("https://[::1]/k")
+      assert refused_url("https://id.example:443:80/k")
+    end
+    test "refuse user information, fragments, spaces and control characters" do
+      assert refused_url("https://u@id.example/k")
+      assert refused_url("https://u:p@id.example/k")
+      assert refused_url("https://id.example/k#x")
+      assert refused_url("https://id.example/a b")
+      assert refused_url("https://id.example/a\r\nX: y")
+      assert refused_url("""https://id.example/a
+b""")
+      assert refused_url("https://id.example/a\tb")
+      assert refused_url("https://id.example\\@evil.example/k")
+      assert refused_url("https://id.example/a\\b")
+      assert refused_url("https://id.example/k@evil")
+      assert refused_url("https://id.exämple/k")
+      assert refused_url("https://id.example/ké")
+    end
+    test "refuse a bad port" do
+      assert refused_url("https://id.example:0/k")
+      assert refused_url("https://id.example:65536/k")
+      assert refused_url("https://id.example:+443/k")
+      assert refused_url("https://id.example:/k")
+      assert refused_url("https://id.example:-1/k")
+      assert refused_url("https://id.example:44a/k")
+      assert refused_url("https://id.example:123456/k")
+      assert refused_url("https://id.example:99999999999999999999/k")
+    end
+    test "accept only DNS names as hosts" do
+      assert url_is(pinned_url("https://id.example", "https://localhost/k"), "localhost", 443, "/k")
+      assert url_is(pinned_url("https://id.example", "https://1.example/k"), "1.example", 443, "/k")
+      assert url_is(pinned_url("https://id.example", "https://a-b.example/k"), "a-b.example", 443, "/k")
+      assert refused_url("https://127.0.0.1/k")
+      assert refused_url("https://127.1/k")
+      assert refused_url("https://2130706433/k")
+      assert refused_url("https://0x7f000001/k")
+      assert refused_url("https://0X7F000001/k")
+      assert refused_url("https://example.0xff/k")
+      assert refused_url("https://example.0x/k")
+      assert refused_url("https://169.254.169.254/k")
+      assert refused_url("https://example.123/k")
+      assert refused_url("https://a.-b.example/k")
+      assert refused_url("https://a-.example/k")
+      assert refused_url("https://a.example.-/k")
+    end
+    test "limit labels to 63 bytes and a host to 253" do
+      let label = String.repeat("a", 63)
+      assert Option.is_some(pinned_url("https://id.example", "https://" ++ label ++ ".example/k"))
+      assert refused_url("https://" ++ label ++ "a.example/k")
+      let host = label ++ "." ++ label ++ "." ++ label ++ "." ++ String.repeat("a", 61)
+      assert String.byte_size(host) == 253
+      assert Option.is_some(pinned_url("https://id.example", "https://" ++ host ++ "/k"))
+      assert refused_url("https://" ++ host ++ "a/k")
+    end
+    test "refuse a path that starts with two slashes" do
+      assert refused_url("https://keys.example//k")
+      assert refused_url("https://keys.example//")
+      assert refused_url("https://keys.example:8443//k")
+      assert url_is(pinned_url("https://id.example", "https://keys.example/a//b"), "keys.example", 443, "/a//b")
+      assert url_is(pinned_url("https://id.example", "https://keys.example/k//"), "keys.example", 443, "/k//")
+      assert url_is(pinned_url("https://id.example", "https://keys.example?//x"), "keys.example", 443, "/?//x")
+    end
+    test "limit a URL to 2048 bytes" do
+      let at_limit = "https://keys.example/" ++ String.repeat("a", 2048 - 21)
+      assert String.byte_size(at_limit) == 2048
+      assert Option.is_some(pinned_url("https://id.example", at_limit))
+      assert refused_url(at_limit ++ "a")
+    end
+    test "refuse a bad issuer" do
+      match Oidc.Source.pinned("http://id.example", "https://keys.example/k") do
+      Err(InvalidIssuer) -> ()
+      _ -> assert false
+      end
+      match Oidc.Source.pinned("https://id.example?x=1", "https://keys.example/k") do
+      Err(InvalidIssuer) -> ()
+      _ -> assert false
+      end
+    end
+    test "have no metadata step" do
+      match Oidc.Source.pinned("https://id.example", "https://keys.example/k") do
+      Ok(source) -> do
+        assert Oidc.Source.is_pinned(source)
+        assert Oidc.Source.issuer(source) == "https://id.example"
+        assert Option.is_none(Oidc.Source.keys_url(source, good_metadata()))
+      end
+      Err(_) -> assert false
+      end
+    end
+  end
+
+  describe "discovered sources" do
+    test "look for metadata under the issuer" do
+      assert url_is(discovered_url("https://id.example"), "id.example", 443, "/.well-known/openid-configuration")
+      assert url_is(discovered_url("https://id.example/"), "id.example", 443, "/.well-known/openid-configuration")
+      assert url_is(discovered_url("https://id.example/tenant/"), "id.example", 443, "/tenant/.well-known/openid-configuration")
+      assert url_is(discovered_url("https://id.example/tenant"), "id.example", 443, "/tenant/.well-known/openid-configuration")
+      assert url_is(discovered_url("https://id.example:8443"), "id.example", 8443, "/.well-known/openid-configuration")
+    end
+    test "keep the issuer exactly as given" do
+      match Oidc.Source.discovered("https://id.example/") do
+      Ok(source) -> do
+        assert Oidc.Source.issuer(source) == "https://id.example/"
+        assert !Oidc.Source.is_pinned(source)
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "refuse a bad issuer" do
+      assert refused_issuer("https://id.example?x=1")
+      assert refused_issuer("https://id.example/?x=1")
+      assert refused_issuer("https://id.example/t?x=1")
+      assert refused_issuer("http://id.example")
+      assert refused_issuer("https://u@id.example")
+      assert refused_issuer("https://id.example#x")
+      assert refused_issuer("https://id.example:0")
+      assert refused_issuer("")
+    end
+    test "refuse an issuer that would put two slashes at the start of the path" do
+      assert refused_issuer("https://id.example//")
+      assert refused_issuer("https://id.example///")
+      assert url_is(discovered_url("https://id.example/a//"), "id.example", 443, "/a//.well-known/openid-configuration")
+    end
+    test "refuse an issuer whose metadata URL would be too long" do
+      -- The metadata path adds "/.well-known/openid-configuration" (33 bytes) to the issuer.
+      let at_limit = "https://id.example/" ++ String.repeat("a", 2048 - 19 - 33)
+      assert Option.is_some(discovered_url(at_limit))
+      assert refused_issuer(at_limit ++ "a")
+    end
+  end
+
+  describe "GitHub" do
+    test "pins the Actions key set" do
+      let source = Oidc.Source.github()
+      assert Oidc.Source.is_pinned(source)
+      assert Oidc.Source.issuer(source) == "https://token.actions.githubusercontent.com"
+      let url = Oidc.Source.first_url(source)
+      assert url.host == "token.actions.githubusercontent.com"
+      assert url.port == 443
+      assert url.path == "/.well-known/jwks"
+    end
+  end
+
+  describe "metadata" do
+    test "gives the key URL" do
+      assert url_is(keys_url_of(good_metadata()), "keys.example", 443, "/jwks")
+      assert url_is(keys_url_of(metadata("https://id.example", "https://keys.example:8443/j?a=b", "[\"RS256\"]")), "keys.example", 8443, "/j?a=b")
+    end
+    test "must name the configured issuer byte for byte" do
+      assert refused_keys(metadata("https://id.example/", "https://keys.example/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://evil.example", "https://keys.example/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://ID.example", "https://keys.example/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example:443", "https://keys.example/jwks", "[\"RS256\"]"))
+      assert refused_keys("{\"jwks_uri\":\"https://keys.example/jwks\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+      assert refused_keys("{\"issuer\":7,\"jwks_uri\":\"https://keys.example/jwks\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+    end
+    test "must name a slash issuer exactly when configured with one" do
+      match Oidc.Source.discovered("https://id.example/") do
+      Ok(source) -> do
+        assert Option.is_some(Oidc.Source.keys_url(source, metadata("https://id.example/", "https://keys.example/jwks", "[\"RS256\"]")))
+        assert Option.is_none(Oidc.Source.keys_url(source, good_metadata()))
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "must use a safe key URL" do
+      assert refused_keys(metadata("https://id.example", "http://keys.example/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://u@keys.example/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://keys.example/jwks#x", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://keys.example/a b", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "", "[\"RS256\"]"))
+      assert refused_keys("{\"issuer\":\"https://id.example\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+      assert refused_keys("{\"issuer\":\"https://id.example\",\"jwks_uri\":5,\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+    end
+    test "must name a DNS host without a double slash" do
+      assert refused_keys(metadata("https://id.example", "https://127.0.0.1/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://169.254.169.254/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://2130706433/jwks", "[\"RS256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://keys.example//jwks", "[\"RS256\"]"))
+      assert url_is(keys_url_of(metadata("https://id.example", "https://keys.example/a//jwks", "[\"RS256\"]")), "keys.example", 443, "/a//jwks")
+    end
+    test "must list RS256" do
+      assert refused_keys(metadata("https://id.example", "https://keys.example/jwks", "[\"ES256\"]"))
+      assert refused_keys(metadata("https://id.example", "https://keys.example/jwks", "[]"))
+      assert refused_keys(metadata("https://id.example", "https://keys.example/jwks", "\"RS256\""))
+      assert refused_keys(metadata("https://id.example", "https://keys.example/jwks", "[\"rs256\"]"))
+      assert refused_keys("{\"issuer\":\"https://id.example\",\"jwks_uri\":\"https://keys.example/jwks\"}")
+    end
+    test "must be a bounded object without repeated members" do
+      assert refused_keys("{\"issuer\":\"https://id.example\",\"issuer\":\"https://id.example\",\"jwks_uri\":\"https://keys.example/jwks\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+      assert refused_keys("{\"issuer\":\"https://id.example\",\"jwks_uri\":\"https://keys.example/jwks\",\"jwks_uri\":\"https://keys.example/jwks\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}")
+      assert refused_keys("[]")
+      assert refused_keys("[" ++ good_metadata() ++ "]")
+      assert refused_keys("")
+      assert refused_keys("not json")
+      let padding = String.repeat(" ", 65536 - String.byte_size(good_metadata()))
+      assert Option.is_some(keys_url_of(good_metadata() ++ padding))
+      assert refused_keys(good_metadata() ++ padding ++ " ")
+    end
+  end
+
+  describe "identity" do
+    test "differs between pinned and discovered sources of one issuer" do
+      match Oidc.Source.discovered("https://id.example") do
+      Ok(found) -> do
+        assert Oidc.Source.identity(found) != identity_of("https://id.example", "https://id.example/.well-known/openid-configuration")
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "differs between two pinned URLs" do
+      assert identity_of("https://id.example", "https://keys.example/a") != identity_of("https://id.example", "https://keys.example/b")
+      assert identity_of("https://id.example", "https://keys.example/a") != identity_of("https://id.example", "https://keys.example:8443/a")
+      assert identity_of("https://id.example", "https://keys.example/a") != identity_of("https://other.example", "https://keys.example/a")
+    end
+    test "is the same for the same source" do
+      assert identity_of("https://id.example", "https://keys.example/a") == identity_of("https://id.example", "https://keys.example/a")
+      assert identity_of("https://id.example", "https://keys.example") == identity_of("https://id.example", "https://keys.example/")
+      assert identity_of("https://id.example", "https://keys.example:443/k") == identity_of("https://id.example", "https://keys.example/k")
+    end
+    test "cannot be forged by moving a character between parts" do
+      assert identity_of("https://id.example/a", "https://keys.example/b") != identity_of("https://id.example/", "https://keys.example/ab")
+      assert identity_of("https://id.example/1", "https://keys.example/k") != identity_of("https://id.example/", "https://keys.example/1k")
+      assert identity_of("https://id.example/a", "https://k.example/b") != identity_of("https://id.example/ab", "https://k.example/b")
+      assert identity_of("https://id.example", "https://keys.example:44/k") != identity_of("https://id.example", "https://keys.example:4/4k")
+      assert identity_of("https://id.example", "https://a.example/b") != identity_of("https://id.example", "https://a.example/b/")
+    end
+    test "differs between discovered sources" do
+      match (Oidc.Source.discovered("https://id.example"), Oidc.Source.discovered("https://id.example/")) do
+      (Ok(a), Ok(b)) -> assert Oidc.Source.identity(a) != Oidc.Source.identity(b)
+      _ -> assert false
+      end
+    end
+  end
+
+end
