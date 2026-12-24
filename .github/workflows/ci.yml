@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install native dependencies on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang libssl-dev zlib1g-dev libbrotli-dev libzstd-dev
+      - name: Install native dependencies on macOS
+        if: runner.os == 'macOS'
+        run: brew install openssl@3 blake3 zstd brotli
+      - name: Install March
+        run: |
+          MARCH_VERSION="$(cat .march-version)"
+          export MARCH_VERSION
+          curl --fail --silent --show-error --location --proto '=https' \
+            --output "$RUNNER_TEMP/install.sh" \
+            "https://github.com/march-language/march/releases/download/${MARCH_VERSION}/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.march/bin" >> "$GITHUB_PATH"
+      - name: Check formatting
+        run: forge format --check
+      - name: Check example formatting
+        run: |
+          (cd examples/verify_fixture && forge format --check)
+          (cd examples/github_keys && forge format --check)
+      - name: Check
+        run: forge check
+      - name: Test
+        run: forge test
+      - name: Test HTTPS against a local server
+        run: python3 test/https/run.py
+      # On macOS, concurrent HTTPS fetches hang inside March's own TLS (an OpenSSL rwlock in
+      # SSL_CTX_new under the runtime's preemption) at v0.10.0 and cb87e37. A single fetch beside
+      # RS256 checks hangs too (measured at v0.10.0). See test/https/run.py.
+      - name: Test concurrent HTTPS fetches and verifications
+        if: runner.os == 'Linux'
+        run: python3 test/https/run.py --race --race-one
+      - name: Build the release archive
+        run: python3 .github/scripts/archive.py "$RUNNER_TEMP/oidc.tar.gz" HEAD
+      - name: Build and run a clean consumer
+        run: python3 .github/scripts/check_consumer.py examples/verify_fixture --archive "$RUNNER_TEMP/oidc.tar.gz"
+      - name: Build the live GitHub keys example as a consumer
+        run: python3 .github/scripts/check_consumer.py examples/github_keys --archive "$RUNNER_TEMP/oidc.tar.gz" --build-only
+      # Fetches GitHub's real keys, so a GitHub outage must not block a merge.
+      - name: Run the live GitHub keys example
+        continue-on-error: true
+        run: python3 .github/scripts/check_consumer.py examples/github_keys --archive "$RUNNER_TEMP/oidc.tar.gz"

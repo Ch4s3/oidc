@@ -1,0 +1,54 @@
+-- Fetches GitHub's real signing keys, checks that a token signed by a key GitHub does not publish is
+-- denied, and counts the keys. CI builds this on every change but does not let a GitHub outage block
+-- a merge, so it runs separately and may fail.
+mod GithubKeys do
+
+  needs IO.Foreign, IO.Clock, IO.Mut("example:github-keys"), IO.NetConnect, IO.NetConnect.TLS, IO.Console, IO.Process
+
+  pfn count_keys(document : String) : Result(Int, Oidc.Error) do
+    Result.map(Oidc.key_set(document), fn entries -> List.length(entries))
+  end
+
+  -- The fixture token from examples/verify_fixture. Its key, `fixture-key`, is not one of GitHub's.
+  pfn foreign_token() do
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9.qc--nITM4FPTysT6oy9hW0cA8c-woAZuz07TNJbh-Si5ZNcEGrIex2xmx-rEXgPIphYpdvZ2s1o9U1bAaAJHZS5oBD8JhWSR81a2B9_PG2FYCibf_wxL9L2svJsq2GCU3PNXLgjDWMmtclUKUqdLcl8tbjzgI2nRmb3x-W0qDP5nDQ4EZ0mUECvFcuCjwhUlRq1yjzqTSFKV15p466SIBbEJ266KavDRwiXtL0PuSOKd_TIlrKJmN6K6NOHtW1MwvkqO6xiv10oQ4wKOc5Yg3yFc8ItNB00fYBnecGnyv7874ukkngQ6ZbgMmcTAAFE8bTWDnpzY05hpYWLYs2NgfQ"
+  end
+
+  -- `main` has no `needs` bound of its own. March refuses a bound on any function that calls
+  -- `Oidc.Keys.open`, `check` or `with_keys`, because the cache holds functions it cannot trace.
+  -- The module's `needs` and the grants in forge.toml still limit what the program can do.
+  fn main() : () do
+    match Oidc.Keys.open(
+      "example:github-keys",
+      Oidc.Source.github(),
+      Oidc.Keys.defaults()
+    ) do
+    Ok(cache) -> do
+      -- On a cold cache this fetches the keys and reads the wall clock, then denies the token.
+      -- `Unavailable` here would mean the fetch or the clock failed.
+      match Oidc.Keys.check(cache, foreign_token(), "https://forgepm.org") do
+      Err(Denied) -> do
+        match Oidc.Keys.with_keys(cache, count_keys) do
+        Ok(count) -> report(count)
+        Err(_) -> fail()
+        end
+      end
+      _ -> fail()
+      end
+    end
+    Err(_) -> fail()
+    end
+  end
+
+  pfn report(count : Int) do
+    Authority.must(
+      println("fetched " ++ String.from_int(count) ++ " GitHub signing keys")
+    )
+  end
+
+  pfn fail() do
+    Authority.must(println("could not fetch GitHub signing keys"))
+    Authority.must(Process.exit(1))
+  end
+
+end

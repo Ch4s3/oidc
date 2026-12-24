@@ -1,0 +1,350 @@
+-- The signing-key cache under concurrent requests. Requests run in tasks and overlap because the
+-- fake provider holds a fetch open. No task may panic: the runner fails the whole file if one does.
+mod KeysConcurrencyTest do
+
+  needs IO.Foreign
+  needs IO.Mut
+  needs IO.Spawn
+
+  pfn jwks() : String do
+    "/jwks"
+  end
+
+  pfn pinned(issuer : String, path : String) : Oidc.Source.Source do
+    match Oidc.Source.pinned(issuer, "https://keys.example" ++ path) do
+    Ok(source) -> source
+    Err(_) -> panic("the test source is invalid")
+    end
+  end
+
+  pfn github() : Oidc.Source.Source do
+    pinned(Oidc.issuer(), jwks())
+  end
+
+  -- Called only outside tasks, so its panic cannot take a task down.
+  pfn open_with(name : String, source : Oidc.Source.Source, settings : Oidc.Keys.Settings, effects : Oidc.Keys.Effects) do
+    match Oidc.Keys.open_with(name, source, settings, effects) do
+    Ok(cache) -> cache
+    Err(_) -> panic("the cache did not open")
+    end
+  end
+
+  pfn open(name : String, effects : Oidc.Keys.Effects) do
+    open_with(name, github(), Oidc.Keys.defaults(), effects)
+  end
+
+  -- Short enough that a waiter's deadline and the end of the cooldown fall together.
+  pfn short() : Oidc.Keys.Settings do
+    { lifetime_s: 60, cooldown_s: 10 }
+  end
+
+  pfn serve(provider : FakeProvider.Provider, path : String, body : String) : () do
+    FakeProvider.set_reply(provider, path, { status: 200, body: body })
+  end
+
+  pfn outcome(result) : String do
+    match result do
+    Ok(_) -> "ok"
+    Err(Denied) -> "denied"
+    Err(Unavailable) -> "unavailable"
+    end
+  end
+
+  pfn check_a(cache) : String do
+    outcome(
+      Oidc.Keys.check(cache, OidcFixtures.token_a(), OidcFixtures.audience())
+    )
+  end
+
+  pfn check_b(cache) : String do
+    outcome(
+      Oidc.Keys.check(cache, OidcFixtures.token_b(), OidcFixtures.audience())
+    )
+  end
+
+  pfn find_kid(cache, kid : String) : String do
+    outcome(
+      Oidc.Keys.with_keys(
+        cache,
+        fn keys -> if String.contains(keys, "\"kid\":\"" ++ kid ++ "\"") do Ok(()) else Err(UnknownKey) end
+      )
+    )
+  end
+
+  pfn start(request) do
+    Authority.must(Task.async(request))
+  end
+
+  -- What a task returned, or "stuck" if it has not finished by `until_ms` of real time. Waiting
+  -- has a limit so that a lost wakeup fails the test instead of hanging the run.
+  pfn settle(task, until_ms : Int) : String do
+    match Task.poll(task) do
+    Some(result) -> Result.unwrap_or(result, "died")
+    None -> do
+      if sys_uptime_ms() >= until_ms do
+        "stuck"
+      else
+        do
+          sleep_ms(1)
+          settle(task, until_ms)
+        end
+      end
+    end
+    end
+  end
+
+  pfn finish(task) : String do
+    settle(task, sys_uptime_ms() + 20000)
+  end
+
+  -- Starts `n` copies of `request` at once and returns what each saw.
+  pfn at_once(n : Int, request) : List(String) do
+    let tasks = List.map(List.range(0, n), fn _ -> start(request))
+    let until_ms = sys_uptime_ms() + 20000
+    List.map(tasks, fn task -> settle(task, until_ms))
+  end
+
+  pfn all_are(results : List(String), expected : String) : Bool do
+    List.length(results) == 32 && List.all(results, fn seen -> seen == expected)
+  end
+
+  pfn clock(effects : Oidc.Keys.Effects) : Int do
+    let now = effects.monotonic_ms()
+    now
+  end
+
+  -- One round of 32 requests on a cold cache, with the fetch held until 31 pauses.
+  pfn crowd(name : String) : (List(String), Int, Int) do
+    let provider = FakeProvider.new(name)
+    serve(provider, jwks(), OidcFixtures.keys_a())
+    let cache = open("cache." ++ name, FakeProvider.effects(provider))
+    FakeProvider.hold_until(provider, 31)
+    let results = at_once(32, fn () -> check_a(cache))
+    (results, FakeProvider.fetches(provider), FakeProvider.held_too_long(provider))
+  end
+
+  -- Stops at the first round that fails, so a stuck round cannot multiply the time limit.
+  pfn rounds_pass(round : Int, rounds : Int) : Bool do
+    if round >= rounds do
+      true
+    else
+      match crowd("concurrent.published." ++ String.from_int(round)) do
+      (results, fetches, too_long) -> do
+        all_are(results, "ok") && fetches == 1 && too_long == 0 && rounds_pass(round + 1, rounds)
+      end
+      end
+    end
+  end
+
+  -- Attempt 1 is held from time 0. A waiter begins at 6,000. When its pauses bring the clock to
+  -- 10,000, a second request claims attempt 2 at 10,000 and is held too. If `publish_late`, attempt
+  -- 1 is let go and publishes when the waiter first reads the clock at 16,000, its own deadline,
+  -- after its last look at the keys. Returns what the waiter saw, the clock when it returned, and
+  -- what the two held requests saw once let go.
+  pfn late_waiter(name : String, publish_late : Bool) : (String, Int, String, String) do
+    let provider = FakeProvider.new(name)
+    serve(provider, jwks(), OidcFixtures.keys_a())
+    let real = FakeProvider.effects(provider)
+    let cache = open_with("cache." ++ name, github(), short(), real)
+    FakeProvider.hold(provider)
+    let first = start(fn () -> check_a(cache))
+    assert FakeProvider.wait_for_held(provider, 1)
+    FakeProvider.advance_ms(provider, 6000)
+    FakeProvider.hold(provider)
+    let second =
+      start(fn () ->
+        let _ = FakeProvider.wait_for_clock(provider, 10000)
+        check_a(cache)
+      )
+    let pause =
+      fn n ->
+        let _ = real.pause_ms(n)
+        let now = real.monotonic_ms()
+        if now >= 10000 do
+          do
+            let _ = FakeProvider.wait_for_held(provider, 2)
+            ()
+          end
+        else
+          ()
+        end
+    let read =
+      fn () ->
+        let now = real.monotonic_ms()
+        let _ =
+          if publish_late && now >= 16000 && FakeProvider.held(provider) == 2 do
+            do
+              let _ = FakeProvider.release(provider)
+              let _ = finish(first)
+              ()
+            end
+          else
+            ()
+          end
+        now
+    let waiter =
+      open_with(
+        "cache." ++ name,
+        github(),
+        short(),
+        { real with pause_ms: pause, monotonic_ms: read }
+      )
+    let seen = check_a(waiter)
+    let returned = clock(real)
+    FakeProvider.release(provider)
+    FakeProvider.release(provider)
+    (seen, returned, finish(first), finish(second))
+  end
+
+  describe "concurrent requests" do
+    test "a cold cache fetches once for many requests" do
+      match crowd("concurrent.crowd") do
+      (results, fetches, too_long) -> do
+        assert fetches == 1
+        assert too_long == 0
+        assert all_are(results, "ok")
+      end
+      end
+    end
+    test "a new key is fetched once for many requests" do
+      let provider = FakeProvider.new("concurrent.rotation")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.concurrent.rotation", FakeProvider.effects(provider))
+      assert check_a(cache) == "ok"
+      FakeProvider.advance_ms(provider, 30000)
+      serve(provider, jwks(), OidcFixtures.keys_ab())
+      FakeProvider.hold_until(provider, 31)
+      assert all_are(at_once(32, fn () -> check_b(cache)), "ok")
+      assert FakeProvider.fetches(provider) == 2
+      assert FakeProvider.held_too_long(provider) == 0
+    end
+    test "a failed fetch fails every waiting request once" do
+      let provider = FakeProvider.new("concurrent.outage")
+      let cache = open("cache.concurrent.outage", FakeProvider.effects(provider))
+      FakeProvider.hold_until(provider, 31)
+      assert all_are(at_once(32, fn () -> check_a(cache)), "unavailable")
+      assert FakeProvider.fetches(provider) == 1
+      assert FakeProvider.held_too_long(provider) == 0
+    end
+    -- Waiters that see a finished attempt look for its keys once. Many rounds give a refresher
+    -- that recorded its outcome before publishing many chances to be seen in between.
+    test "a waiter that sees a finished refresh finds its keys" do
+      assert rounds_pass(0, 20)
+    end
+  end
+
+  describe "concurrent requests with a stalled refresh" do
+    test "a held refresh is waited on, then cleared by the cooldown" do
+      let provider = FakeProvider.new("concurrent.held")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let real = FakeProvider.effects(provider)
+      let cache = open("cache.concurrent.held", real)
+      FakeProvider.hold(provider)
+      let refresher = start(fn () -> check_a(cache))
+      assert FakeProvider.wait_for_held(provider, 1)
+      assert check_a(cache) == "unavailable"
+      assert clock(real) == 10000
+      FakeProvider.advance_ms(provider, 19999)
+      assert check_a(cache) == "unavailable"
+      assert FakeProvider.fetches(provider) == 1
+      FakeProvider.advance_ms(provider, 1)
+      assert check_a(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+      FakeProvider.release(provider)
+      assert finish(refresher) == "ok"
+    end
+    test "a refresher that finishes late leaves the newer keys in place" do
+      let provider = FakeProvider.new("concurrent.late")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let cache = open("cache.concurrent.late", FakeProvider.effects(provider))
+      FakeProvider.hold(provider)
+      let refresher = start(fn () -> check_a(cache))
+      assert FakeProvider.wait_for_held(provider, 1)
+      FakeProvider.advance_ms(provider, 30000)
+      serve(provider, jwks(), OidcFixtures.keys_ab())
+      assert check_b(cache) == "ok"
+      FakeProvider.release(provider)
+      assert finish(refresher) == "ok"
+      assert check_b(cache) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+    test "a waiter gives up 10 s after it began, not after the attempt began" do
+      match late_waiter("concurrent.began", false) do
+      (seen, returned, first, second) -> do
+        assert seen == "unavailable"
+        assert returned == 16000
+        assert first == "ok"
+        assert second == "ok"
+      end
+      end
+    end
+    test "keys published just before a waiter's deadline are used" do
+      -- While attempt 2 still runs: attempt 1 is let go and publishes at the waiter's deadline.
+      match late_waiter("concurrent.deadline.running", true) do
+      (seen, returned, first, second) -> do
+        assert seen == "ok"
+        assert returned == 16000
+        assert first == "ok"
+        assert second == "ok"
+      end
+      end
+      -- After the attempt has finished, where the waiter would otherwise claim the next one.
+      let provider = FakeProvider.new("concurrent.deadline.finished")
+      serve(provider, jwks(), OidcFixtures.keys_a())
+      let real = FakeProvider.effects(provider)
+      let cache = open_with("cache.concurrent.deadline.finished", github(), short(), real)
+      FakeProvider.hold(provider)
+      let refresher = start(fn () -> check_a(cache))
+      assert FakeProvider.wait_for_held(provider, 1)
+      let read =
+        fn () ->
+          let now = real.monotonic_ms()
+          let _ =
+            if now >= 10000 && FakeProvider.held(provider) > 0 do
+              let _ = FakeProvider.release(provider)
+              let _ = finish(refresher)
+              ()
+            else
+              ()
+            end
+          now
+      let waiter = open_with("cache.concurrent.deadline.finished", github(), short(), { real with monotonic_ms: read })
+      assert check_a(waiter) == "ok"
+      assert clock(real) == 10000
+      assert finish(refresher) == "ok"
+      assert FakeProvider.fetches(provider) == 1
+    end
+  end
+
+  describe "concurrent requests for two issuers" do
+    test "one issuer's held refresh does not hold up another's" do
+      let provider = FakeProvider.new("concurrent.issuers")
+      serve(provider, "/one", OidcFixtures.keys_a())
+      serve(provider, "/two", OidcFixtures.keys_b())
+      let effects = FakeProvider.effects(provider)
+      let one =
+        open_with(
+          "cache.concurrent.issuers",
+          pinned("https://one.example", "/one"),
+          Oidc.Keys.defaults(),
+          effects
+        )
+      let two =
+        open_with(
+          "cache.concurrent.issuers",
+          pinned("https://two.example", "/two"),
+          Oidc.Keys.defaults(),
+          effects
+        )
+      FakeProvider.hold(provider)
+      let held = start(fn () -> find_kid(one, "key-a"))
+      assert FakeProvider.wait_for_held(provider, 1)
+      assert find_kid(two, "key-b") == "ok"
+      assert FakeProvider.held(provider) == 1
+      FakeProvider.release(provider)
+      assert finish(held) == "ok"
+      assert FakeProvider.fetches(provider) == 2
+    end
+  end
+
+end

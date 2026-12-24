@@ -1,0 +1,184 @@
+-- The library's only network code. Its limits on time, size and destination are security
+-- properties: a slow or hostile key server must cost a caller no more than the time it allowed,
+-- and no more memory than one bounded response.
+mod Oidc.Https do
+
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+
+  -- Whole response, headers included, as Oidc.Framing allows.
+  pfn max_response() : Int do
+    98304
+  end
+
+  -- Connect, handshake and each read wait at most this long, and never past the call's deadline.
+  pfn step_limit_ms() : Int do
+    3000
+  end
+
+  pfn smaller(a : Int, b : Int) : Int do
+    if a < b do a else b end
+  end
+
+  -- What is left of the call's time on the monotonic clock, capped at one step.
+  pfn step_ms(deadline : Int) : Int do
+    let now = sys_uptime_ms()
+    smaller(deadline - now, step_limit_ms())
+  end
+
+  pfn all_bytes(text : String, index : Int, ok : Int -> Bool) : Bool do
+    if index >= String.byte_size(text) do
+      true
+    else
+      ok(string_byte_at(text, index)) && all_bytes(text, index + 1, ok)
+    end
+  end
+
+  pfn is_host_byte(ch : Int) : Bool do
+    ch >= 48 && ch <= 57 || ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch == 46 || ch == 45
+  end
+
+  pfn is_path_byte(ch : Int) : Bool do
+    ch >= 33 && ch <= 126
+  end
+
+  -- Oidc.Source checks the URLs it makes, but a record built by hand reaches here unchecked, and
+  -- these fields are written into the request. No space, CR or LF can get through.
+  pfn writable(url : Oidc.Source.Url) : Bool do
+    String.byte_size(url.host) > 0 && all_bytes(url.host, 0, is_host_byte) && url.port >= 1 && url.port <= 65535 && String.starts_with(url.path, "/") && all_bytes(url.path, 0, is_path_byte)
+  end
+
+  pfn request(url : Oidc.Source.Url) : String do
+    let host =
+      if url.port == 443 do
+        url.host
+      else
+        url.host ++ ":" ++ int_to_string(url.port)
+      end
+    "GET " ++
+    url.path ++
+    " HTTP/1.1\r\nHost: " ++
+    host ++
+    "\r\nAccept: application/json\r\nUser-Agent: march-oidc\r\nConnection: close\r\n\r\n"
+  end
+
+  -- Reads until the peer closes, the response passes the size limit, or time runs out.
+  --
+  -- `Tls.read_timeout` gives `Ok(Some(""))` for a close_notify (SSL_ERROR_ZERO_RETURN), and also
+  -- for SSL_ERROR_SYSCALL with nothing read. With OpenSSL 3, which both CI platforms link, a TCP
+  -- close without close_notify is neither: it is SSL_ERROR_SSL "unexpected eof while reading",
+  -- an `Err`, because the runtime does not set SSL_OP_IGNORE_UNEXPECTED_EOF. So `Ok(Some(""))` is
+  -- the clean close, and any `Err` is framed as unclean: a response complete by its own length
+  -- still stands, and one that only the close would have ended is refused. With OpenSSL 1.1 an
+  -- unclean close would read as clean; test/https/run.py has a row that catches that.
+  pfn read_response(conn : Tls.TlsConn, deadline : Int, raw : String) : Result({ status : Int, body : String }, String) do
+    let wait = step_ms(deadline)
+    if wait <= 0 do
+      Err("timed out")
+    else
+      do
+        let room = max_response() - String.byte_size(raw)
+        match Tls.read_timeout(conn, room + 1, wait) do
+        Ok(None) -> Err("timed out")
+        Ok(Some("")) -> Oidc.Framing.response(raw, true)
+        Ok(Some(chunk)) -> do
+          let longer = raw ++ chunk
+          if String.byte_size(longer) > max_response() do
+            Err("response too large")
+          else
+            read_response(conn, deadline, longer)
+          end
+        end
+        Err(_) -> Oidc.Framing.response(raw, false)
+        end
+      end
+    end
+  end
+
+  -- Owns `conn` from here: closed on every path, which also closes its socket.
+  pfn exchange(conn : Tls.TlsConn, url : Oidc.Source.Url, deadline : Int) : Result({ status : Int, body : String }, String) do
+    let result =
+      match Tls.write(conn, request(url)) do
+      Err(e) -> Err(Tls.error_to_string(e))
+      Ok(_) -> read_response(conn, deadline, "")
+      end
+    Tls.close(conn)
+    result
+  end
+
+  -- Owns `socket`: handed to the TLS connection on a successful handshake, closed otherwise.
+  pfn secure(socket, ctx : Tls.TlsCtx, url : Oidc.Source.Url, deadline : Int) : Result({ status : Int, body : String }, String) do
+    let wait = step_ms(deadline)
+    -- SO_RCVTIMEO is what bounds the handshake: Tls.connect reads it as an absolute deadline.
+    let limited =
+      if wait <= 0 do
+        Err("timed out")
+      else
+        Result.map_err(Socket.set_recv_timeout(socket, wait), Socket.error_message)
+      end
+    match limited do
+    Err(e) -> do
+      let _ = Socket.close(socket)
+      Err(e)
+    end
+    Ok(_) -> do
+      match Tls.connect(socket, ctx, url.host) do
+      Err(e) -> do
+        let _ = Socket.close(socket)
+        Err(Tls.error_to_string(e))
+      end
+      Ok(conn) -> exchange(conn, url, deadline)
+      end
+    end
+    end
+  end
+
+  pfn dial(ctx : Tls.TlsCtx, url : Oidc.Source.Url, deadline : Int) : Result({ status : Int, body : String }, String) do
+    let wait = step_ms(deadline)
+    if wait <= 0 do
+      Err("timed out")
+    else
+      match Socket.connect_timeout(url.host, url.port, wait) do
+      Err(_) -> Err("connection refused by capability")
+      Ok(Err(e)) -> Err(Socket.error_message(e))
+      Ok(Ok(socket)) -> secure(socket, ctx, url, deadline)
+      end
+    end
+  end
+
+  doc """
+  GET `url` over HTTPS, verifying the server's certificate for `url.host` against the system
+  roots, and frame the response with `Oidc.Framing.response`. Every status, a redirect included,
+  is `Ok`: redirects are never followed, and the caller decides what a status means.
+
+  `allowed_ms` bounds the call on the monotonic clock: the TCP connect, the TLS handshake and
+  each read wait at most 3,000 ms and never past what is left. The request is a few hundred
+  bytes, so the one write, which has no deadline of its own, fits the socket's send buffer. The
+  response may be at most 98,304 bytes; reading stops as soon as it is longer.
+
+  Name resolution is not bounded: at March v0.10.0 and cb87e37 the runtime's
+  `tcp_connect_timeout` bounds only the TCP handshake, and resolves the host first with a
+  `getaddrinfo` that has no deadline (it parks only this task, on a helper thread). So a slow
+  resolver can make a call run past `allowed_ms`. The resolver asks for IPv4 addresses only.
+
+  Needs `IO.NetConnect` for the host and port, and `IO.NetConnect.TLS`; a refusal is an `Err`.
+  """
+  fn get(url : Oidc.Source.Url, allowed_ms : Int) : Result({ status : Int, body : String }, String) do
+    let started = sys_uptime_ms()
+    let deadline = started + allowed_ms
+    if !writable(url) do
+      Err("address cannot be written into a request")
+    else
+      match Tls.client_ctx(Tls.default_client_config()) do
+      Err(_) -> Err("TLS refused by capability")
+      Ok(Err(e)) -> Err(Tls.error_to_string(e))
+      Ok(Ok(ctx)) -> do
+        let result = dial(ctx, url, deadline)
+        Tls.ctx_free(ctx)
+        result
+      end
+      end
+    end
+  end
+
+end

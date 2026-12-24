@@ -1,0 +1,64 @@
+name: Verify OIDC release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published OIDC version to install from ForgePM, such as 0.2.0
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install native dependencies on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang libssl-dev zlib1g-dev libbrotli-dev libzstd-dev
+      - name: Install native dependencies on macOS
+        if: runner.os == 'macOS'
+        run: brew install openssl@3 blake3 zstd brotli
+      - name: Install March
+        run: |
+          MARCH_VERSION="$(cat .march-version)"
+          export MARCH_VERSION
+          curl --fail --silent --show-error --location --proto '=https' \
+            --output "$RUNNER_TEMP/install.sh" \
+            "https://github.com/march-language/march/releases/download/${MARCH_VERSION}/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.march/bin" >> "$GITHUB_PATH"
+      # The script checks the published archive's checksum before it builds anything.
+      - name: Build and run the offline example from the published release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/check_consumer.py examples/verify_fixture --version "$VERSION"
+      - name: Build the live GitHub keys example from the published release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/check_consumer.py examples/github_keys --version "$VERSION" --build-only
+      # DNS has no deadline in March's runtime, so a step timeout is the only bound on this fetch.
+      # A GitHub outage must not fail a release that was verified above.
+      - name: Run the live GitHub keys example
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/check_consumer.py examples/github_keys --version "$VERSION"

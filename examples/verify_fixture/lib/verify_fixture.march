@@ -1,0 +1,31 @@
+-- Consumes OIDC as a dependency, so a packaging mistake fails here and not in a release.
+mod VerifyFixture do
+
+  needs IO.Foreign, IO.Console, IO.Process
+
+  pfn assertion() do
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9.qc--nITM4FPTysT6oy9hW0cA8c-woAZuz07TNJbh-Si5ZNcEGrIex2xmx-rEXgPIphYpdvZ2s1o9U1bAaAJHZS5oBD8JhWSR81a2B9_PG2FYCibf_wxL9L2svJsq2GCU3PNXLgjDWMmtclUKUqdLcl8tbjzgI2nRmb3x-W0qDP5nDQ4EZ0mUECvFcuCjwhUlRq1yjzqTSFKV15p466SIBbEJ266KavDRwiXtL0PuSOKd_TIlrKJmN6K6NOHtW1MwvkqO6xiv10oQ4wKOc5Yg3yFc8ItNB00fYBnecGnyv7874ukkngQ6ZbgMmcTAAFE8bTWDnpzY05hpYWLYs2NgfQ"
+  end
+
+  pfn keys() do
+    "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"fixture-key\",\"n\":\"x6zQjJwAdQqlXSeSMfThu5nejF4Rdk4O0DrdKuwErjR8Uai_ACx2PHIAyoseP7pZEBis2mr3gvtiy_vQ-BVuig55296bWDDcigpGxXhf-JTlCtE-bo358rqOo5K8G1Q4XuTywQ5FgXkajmcIFjDAKcjWES4IqdIetiQYoSxVHIgPvioq7hrPJr1bdBbk7gYgobHEY2cEpravZwCS8UqYz-BmqWj2c48uma8oL1pWZ690nikxTdcUYoPRszq0M3njutuivPhPRJtzxAQEUZDHK5jxXcmO0OTiTVJrHymt-H6j4wWpqMhzkSz8M-l70UvThRyxKe92VmgVQ1iq7YaDzw\",\"e\":\"AQAB\"}]}"
+  end
+
+  fn main() : () needs IO.Foreign, IO.Console, IO.Process do
+    match Oidc.check(assertion(), keys(), "https://forgepm.org", 1797440100) do
+    Ok(claims) -> do
+      match Oidc.text(claims, "repository_id") do
+      Some("12345") -> Authority.must(println("verified repository 12345"))
+      _ -> fail()
+      end
+    end
+    Err(_) -> fail()
+    end
+  end
+
+  pfn fail() do
+    Authority.must(println("verification failed"))
+    Authority.must(Process.exit(1))
+  end
+
+end

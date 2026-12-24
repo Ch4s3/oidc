@@ -1,0 +1,12 @@
+[package]
+name = "verify_fixture"
+version = "0.1.0"
+type = "app"
+entrypoint = "lib/verify_fixture.march"
+description = "Checks the OIDC package's fixture token the way a consumer would"
+
+[deps]
+oidc = { path = "../..", grant = ["IO.Foreign"] }
+
+[ffi]
+dependencies = ["oidc"]

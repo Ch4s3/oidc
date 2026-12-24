@@ -19,7 +19,17 @@ mod OidcTest do
     1797440100
   end
 
+  pfn repository_id(claims : Oidc.VerifiedClaims) : Option(String) do
+    Oidc.text(claims, "repository_id")
+  end
+
   describe "GitHub Actions assertions" do
+    test "claims can be named in an annotation" do
+      match Oidc.check(assertion(), keys(), audience(), now()) do
+      Ok(claims) -> assert repository_id(claims) == Some("12345")
+      Err(_) -> assert false
+      end
+    end
     test "verifies RS256 and exposes authenticated claims" do
       match Oidc.check(assertion(), keys(), audience(), now()) do
       Ok(claims) -> do

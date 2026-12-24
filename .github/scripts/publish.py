@@ -14,10 +14,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import archive
+
 ORIGIN = "https://forgepm.org"
 ISSUER = "https://token.actions.githubusercontent.com"
-PACKAGE = "oidc"
-SOURCES = [".march-version", "LICENSE", "README.md", "forge.toml", "lib", "native", "test"]
+PACKAGE = archive.PACKAGE
+# The release version appears in one place, forge.toml, so a bump cannot leave a stale agent.
+USER_AGENT = "OIDC-Release/" + tomllib.loads(Path("forge.toml").read_text())["package"]["version"]
 
 
 class RejectRedirect(urllib.request.HTTPRedirectHandler):
@@ -55,7 +58,7 @@ def forgepm_json(url, step, payload, headers):
         process = subprocess.run(
             ["curl", "--disable", "--silent", "--show-error", "--proto", "=https",
              "--connect-timeout", "8", "--max-time", "30", "--max-filesize", "131072",
-             "--user-agent", "OIDC-Release/0.1.1", "--header", "@-",
+             "--user-agent", USER_AGENT, "--header", "@-",
              "--data-binary", f"@/proc/self/fd/{body.fileno()}",
              "--write-out", "\n%{http_code}\t%header{cf-ray}\t%header{cf-mitigated}", url],
             input=header_bytes, capture_output=True, check=False, pass_fds=(body.fileno(),),
@@ -137,9 +140,7 @@ def publish(assertion):
     if manifest["name"] != PACKAGE or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         sys.exit("Expected a stable OIDC release")
     sha = os.environ["GITHUB_SHA"]
-    tarball = subprocess.check_output(
-        ["git", "archive", "--format=tar.gz", f"--prefix={PACKAGE}/", sha, "--", *SOURCES]
-    )
+    tarball = archive.build(sha)
     checksum = hashlib.sha256(tarball).hexdigest()
     result = forgepm_json(
         ORIGIN + "/api/v1/auth/oidc",
@@ -171,7 +172,7 @@ def public_get(path):
     response = subprocess.run(
         ["curl", "--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
          "--connect-timeout", "8", "--max-time", "25", "--max-filesize", "16777216",
-         "--user-agent", "OIDC-Release/0.1.1", ORIGIN + path],
+         "--user-agent", USER_AGENT, ORIGIN + path],
         capture_output=True, check=False,
         env={key: value for key, value in os.environ.items()
              if key not in ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "FORGE_TOKEN")},

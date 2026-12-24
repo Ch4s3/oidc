@@ -1,0 +1,139 @@
+-- Drives Oidc.Https for test/https/run.py, which starts the server and reads what this prints.
+--   probe get PORT PATH     one request with 5,000 ms: "ok STATUS BYTES" or "error"
+--   probe leak PORT COUNT   COUNT requests to /keys, then the peak resident size after 50 and COUNT
+--   probe race PORT ROUNDS  per round, 16 requests and 16 RS256 checks at once
+--   probe race-one PORT ROUNDS  per round, 1 request and 16 RS256 checks at once, as when one
+--                           refresh runs while other requests verify
+mod HttpsProbe do
+
+  needs IO.Foreign, IO.Console, IO.Process, IO.NetConnect, IO.NetConnect.TLS, IO.Spawn
+
+  -- The repository's public fixture token and key set (examples/verify_fixture).
+  pfn assertion() do
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5IiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpleGFtcGxlL2JlYWNvbjplbnZpcm9ubWVudDpmb3JnZXBtIiwiYXVkIjoiaHR0cHM6Ly9mb3JnZXBtLm9yZyIsImlhdCI6MTc5NzQ0MDAwMCwibmJmIjoxNzk3NDQwMDAwLCJleHAiOjE3OTc0NDAzMDAsImp0aSI6InN5bnRoZXRpYy1iZWFjb24tZml4dHVyZSIsInJlcG9zaXRvcnkiOiJleGFtcGxlL2JlYWNvbiIsInJlcG9zaXRvcnlfaWQiOiIxMjM0NSIsInJlcG9zaXRvcnlfb3duZXJfaWQiOiI5ODc2NSIsIndvcmtmbG93X3JlZiI6ImV4YW1wbGUvYmVhY29uLy5naXRodWIvd29ya2Zsb3dzL3JlbGVhc2UueW1sQHJlZnMvaGVhZHMvbWFpbiIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlZl9wcm90ZWN0ZWQiOiJ0cnVlIiwiZW52aXJvbm1lbnQiOiJmb3JnZXBtIiwiZXZlbnRfbmFtZSI6IndvcmtmbG93X2Rpc3BhdGNoIiwicnVuX2lkIjoiMTIzNDU2IiwicnVuX2F0dGVtcHQiOiIxIiwic2hhIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9.qc--nITM4FPTysT6oy9hW0cA8c-woAZuz07TNJbh-Si5ZNcEGrIex2xmx-rEXgPIphYpdvZ2s1o9U1bAaAJHZS5oBD8JhWSR81a2B9_PG2FYCibf_wxL9L2svJsq2GCU3PNXLgjDWMmtclUKUqdLcl8tbjzgI2nRmb3x-W0qDP5nDQ4EZ0mUECvFcuCjwhUlRq1yjzqTSFKV15p466SIBbEJ266KavDRwiXtL0PuSOKd_TIlrKJmN6K6NOHtW1MwvkqO6xiv10oQ4wKOc5Yg3yFc8ItNB00fYBnecGnyv7874ukkngQ6ZbgMmcTAAFE8bTWDnpzY05hpYWLYs2NgfQ"
+  end
+
+  pfn keys() do
+    "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"fixture-key\",\"n\":\"x6zQjJwAdQqlXSeSMfThu5nejF4Rdk4O0DrdKuwErjR8Uai_ACx2PHIAyoseP7pZEBis2mr3gvtiy_vQ-BVuig55296bWDDcigpGxXhf-JTlCtE-bo358rqOo5K8G1Q4XuTywQ5FgXkajmcIFjDAKcjWES4IqdIetiQYoSxVHIgPvioq7hrPJr1bdBbk7gYgobHEY2cEpravZwCS8UqYz-BmqWj2c48uma8oL1pWZ690nikxTdcUYoPRszq0M3njutuivPhPRJtzxAQEUZDHK5jxXcmO0OTiTVJrHymt-H6j4wWpqMhzkSz8M-l70UvThRyxKe92VmgVQ1iq7YaDzw\",\"e\":\"AQAB\"}]}"
+  end
+
+  pfn url(port : Int, path : String) : Oidc.Source.Url do
+    { host: "localhost", port: port, path: path }
+  end
+
+  pfn number(text : String) : Int do
+    match string_to_int(text) do
+    Some(n) -> n
+    None -> usage()
+    end
+  end
+
+  pfn usage() do
+    Authority.must(
+      IO.warn(
+        "usage: probe get PORT PATH | leak PORT COUNT | race[-one] PORT ROUNDS"
+      )
+    )
+    Authority.must(Process.exit(2))
+    panic("unreachable")
+  end
+
+  pfn fetch(port : Int, path : String) : Result({ status : Int, body : String }, String) do
+    Oidc.Https.get(url(port, path), 5000)
+  end
+
+  pfn get(port : Int, path : String) : () do
+    match fetch(port, path) do
+    Ok(reply) -> do
+      Authority.must(
+        println(
+          "ok " ++
+          int_to_string(reply.status) ++
+          " " ++
+          int_to_string(String.byte_size(reply.body))
+        )
+      )
+    end
+    Err(reason) -> do
+      Authority.must(IO.warn(reason))
+      Authority.must(println("error"))
+    end
+    end
+  end
+
+  -- Requests run one after another; every one must succeed, so a leaked descriptor shows too.
+  pfn leak(port : Int, count : Int) : () do
+    let failures =
+      List.fold_left(List.range(1, count + 1), 0, fn (failed, n) ->
+        let ok = Result.is_ok(fetch(port, "/keys"))
+        let _ =
+          if n == 50 || n == count do
+            do
+              let peak = System.mem_peak_bytes()
+              Authority.must(
+                println(
+                  "rss " ++ int_to_string(n) ++ " " ++ int_to_string(peak)
+                )
+              )
+            end
+          else
+            ()
+          end
+        if ok do failed else failed + 1 end
+      )
+    Authority.must(println("failures " ++ int_to_string(failures)))
+  end
+
+  pfn request_task(port : Int) do
+    Authority.must(Task.async(fn () ->
+      match fetch(port, "/keys") do
+      Ok(reply) -> reply.status == 200
+      Err(_) -> false
+      end
+    ))
+  end
+
+  pfn check_task() do
+    Authority.must(
+      Task.async(
+        fn () -> Result.is_ok(Oidc.check(assertion(), keys(), "https://forgepm.org", 1797440100))
+      )
+    )
+  end
+
+  -- True when every task of one round finished and succeeded.
+  pfn round(port : Int, fetches : Int) : Bool do
+    let tasks =
+      List.append(
+        List.map(List.range(0, fetches), fn _ -> request_task(port)),
+        List.map(List.range(0, 16), fn _ -> check_task())
+      )
+    List.all(
+      List.map(tasks, fn task -> Result.unwrap_or(Task.await(task), false)),
+      fn passed -> passed
+    )
+  end
+
+  pfn race(port : Int, rounds : Int, fetches : Int) : () do
+    let passed =
+      List.length(
+        List.filter(List.range(0, rounds), fn _ -> round(port, fetches))
+      )
+    Authority.must(
+      println(
+        "rounds " ++ int_to_string(passed) ++ " of " ++ int_to_string(rounds)
+      )
+    )
+  end
+
+  fn main() : () do
+    match Authority.must(Process.argv()) do
+    Cons(_, Cons("get", Cons(port, Cons(path, Nil)))) -> get(number(port), path)
+    Cons(_, Cons("leak", Cons(port, Cons(count, Nil)))) -> leak(number(port), number(count))
+    Cons(_, Cons("race", Cons(port, Cons(rounds, Nil)))) -> race(number(port), number(rounds), 16)
+    Cons(_, Cons("race-one", Cons(port, Cons(rounds, Nil)))) -> race(number(port), number(rounds), 1)
+    _ -> usage()
+    end
+  end
+
+end

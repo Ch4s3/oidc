@@ -1,0 +1,249 @@
+-- The framing parser reads bytes from a peer, so every ambiguity must be a refusal.
+mod FramingTest do
+
+  pfn ok(head : String, body : String) : String do
+    "HTTP/1.1 200 OK\r\n" ++ head ++ "\r\n" ++ body
+  end
+
+  pfn refused(raw : String, clean : Bool) : Bool do
+    Result.is_err(Oidc.Framing.response(raw, clean))
+  end
+
+  pfn body_of(raw : String, clean : Bool) : String do
+    match Oidc.Framing.response(raw, clean) do
+    Ok(r) -> r.body
+    Err(_) -> "<refused>"
+    end
+  end
+
+  pfn chunked(body : String) : String do
+    ok("Transfer-Encoding: chunked\r\n", body)
+  end
+
+  pfn sized(n : Int) : String do
+    ok("Content-Length: " ++ int_to_string(n) ++ "\r\n", String.repeat("a", n))
+  end
+
+  describe "accepted responses" do
+    test "content length" do
+      match Oidc.Framing.response(ok("Content-Length: 5\r\n", "hello"), true) do
+      Ok(r) -> do
+        assert r.status == 200
+        assert r.body == "hello"
+      end
+      Err(_) -> assert false
+      end
+    end
+    test "chunked" do
+      assert body_of(chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"), true) == "hello world"
+    end
+    test "chunked with an upper-case size" do
+      assert body_of(chunked("A\r\n0123456789\r\n0\r\n\r\n"), true) == "0123456789"
+    end
+    test "neither header with a clean close" do
+      assert body_of(ok("", "all of it"), true) == "all of it"
+    end
+    test "HTTP/1.0 and a missing reason phrase" do
+      match Oidc.Framing.response("HTTP/1.0 404\r\nContent-Length: 0\r\n\r\n", false) do
+      Ok(r) -> assert r.status == 404
+      Err(_) -> assert false
+      end
+    end
+    test "header names are case-insensitive and values trimmed" do
+      assert body_of(ok("CONTENT-length:  3 \r\n", "abc"), true) == "abc"
+      assert body_of(chunked_upper(), true) == "ab"
+    end
+    test "leading zeros in a length" do
+      assert body_of(ok("Content-Length: 0003\r\n", "abc"), true) == "abc"
+    end
+    test "other headers are ignored" do
+      assert body_of(ok("Content-Type: application/json\r\nContent-Length: 2\r\n", "{}"), true) == "{}"
+    end
+    test "exactly 65536 bytes by each framing" do
+      assert String.byte_size(body_of(sized(65536), true)) == 65536
+      assert String.byte_size(body_of(ok("", String.repeat("a", 65536)), true)) == 65536
+      let two =
+        chunked(
+          "8000\r\n" ++
+          String.repeat("a", 32768) ++
+          "\r\n8000\r\n" ++
+          String.repeat("a", 32768) ++
+          "\r\n0\r\n\r\n"
+        )
+      assert String.byte_size(body_of(two, true)) == 65536
+    end
+  end
+
+  pfn chunked_upper() : String do
+    ok("tRANSFER-eNCODING:  CHUNKED \r\n", "2\r\nab\r\n0\r\n\r\n")
+  end
+
+  describe "content length" do
+    test "a body shorter or longer than declared" do
+      assert refused(ok("Content-Length: 5\r\n", "hell"), true)
+      assert refused(ok("Content-Length: 5\r\n", "hello!"), true)
+      assert refused(ok("Content-Length: 5\r\n", "hello\r\n"), true)
+      assert refused(ok("Content-Length: 5\r\n", "hell"), false)
+    end
+    test "malformed values" do
+      assert refused(ok("Content-Length: +5\r\n", "hello"), true)
+      assert refused(ok("Content-Length: -1\r\n", ""), true)
+      assert refused(ok("Content-Length: \r\n", ""), true)
+      assert refused(ok("Content-Length: 5 5\r\n", "hello"), true)
+      assert refused(ok("Content-Length: 0x5\r\n", "hello"), true)
+      assert refused(ok("Content-Length: 5,5\r\n", "hello"), true)
+    end
+    test "limits" do
+      assert refused(sized(65537), true)
+      assert refused(ok("Content-Length: 0000005\r\n", "hello"), true)
+      assert refused(ok("Content-Length: 99999999999999999999\r\n", ""), true)
+    end
+    test "two lengths even if equal" do
+      assert refused(ok("Content-Length: 5\r\nContent-Length: 5\r\n", "hello"), true)
+      assert refused(ok("Content-Length: 5\r\ncontent-length: 5\r\n", "hello"), true)
+    end
+  end
+
+  describe "transfer encoding" do
+    test "a length together with chunked" do
+      assert refused(ok("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", "5\r\nhello\r\n0\r\n\r\n"), true)
+    end
+    test "two transfer encodings" do
+      assert refused(ok("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", "0\r\n\r\n"), true)
+    end
+    test "anything but chunked" do
+      assert refused(ok("Transfer-Encoding: gzip, chunked\r\n", "0\r\n\r\n"), true)
+      assert refused(ok("Transfer-Encoding: identity\r\n", "hello"), true)
+      assert refused(ok("Transfer-Encoding: chunked, chunked\r\n", "0\r\n\r\n"), true)
+      assert refused(ok("Transfer-Encoding: chunkedx\r\n", "0\r\n\r\n"), true)
+    end
+  end
+
+  describe "no declared length" do
+    test "an unclean close" do
+      assert refused(ok("", "partial"), false)
+    end
+    test "more than 65536 bytes" do
+      assert refused(ok("", String.repeat("a", 65537)), true)
+    end
+  end
+
+  describe "chunked bodies" do
+    test "a truncated chunk" do
+      assert refused(chunked("5\r\nhel"), true)
+      assert refused(chunked("5\r\nhello"), true)
+      assert refused(chunked("5\r\nhello\r"), true)
+      assert refused(chunked("5"), true)
+      assert refused(chunked("5\r"), true)
+    end
+    test "a missing final chunk" do
+      assert refused(chunked("5\r\nhello\r\n"), true)
+      assert refused(chunked("5\r\nhello\r\n0\r\n"), true)
+      assert refused(chunked(""), true)
+    end
+    test "chunk data not followed by exactly CRLF" do
+      assert refused(chunked("5\r\nhelloXX0\r\n\r\n"), true)
+      assert refused(chunked("5\r\nhello\n0\r\n\r\n"), true)
+      assert refused(chunked("5\r\nhello0\r\n\r\n"), true)
+      assert refused(chunked("5\r\nhell\r\n0\r\n\r\n"), true)
+    end
+    test "a chunk extension" do
+      assert refused(chunked("5;ext=1\r\nhello\r\n0\r\n\r\n"), true)
+      assert refused(chunked("5 \r\nhello\r\n0\r\n\r\n"), true)
+      assert refused(chunked("0;x\r\n\r\n"), true)
+    end
+    test "trailers and garbage after the last chunk" do
+      assert refused(chunked("0\r\nX-Trailer: 1\r\n\r\n"), true)
+      assert refused(chunked("0\r\n\r\nGET /"), true)
+      assert refused(chunked("0\r\n\r\n\r\n"), true)
+      assert refused(chunked("0\r\n\r\n0\r\n\r\n"), true)
+    end
+    test "bad sizes" do
+      assert refused(chunked("\r\n0\r\n\r\n"), true)
+      assert refused(chunked("g\r\nx\r\n0\r\n\r\n"), true)
+      assert refused(chunked("-1\r\n0\r\n\r\n"), true)
+      assert refused(chunked("+1\r\na\r\n0\r\n\r\n"), true)
+      assert refused(chunked("0x1\r\na\r\n0\r\n\r\n"), true)
+      assert refused(chunked("000001\r\na\r\n0\r\n\r\n"), true)
+    end
+    test "a decoded total over 65536" do
+      let big = String.repeat("a", 32769)
+      assert refused(chunked("8000\r\n" ++ String.repeat("a", 32768) ++ "\r\n8001\r\n" ++ ("a" ++ String.repeat("a", 32768)) ++ "\r\n0\r\n\r\n"), true)
+      assert refused(chunked("10001\r\n0\r\n\r\n"), true)
+      assert refused(chunked("fffff\r\n"), true)
+      assert String.byte_size(big) == 32769
+    end
+    test "a leading-zero size" do
+      assert body_of(chunked("0005\r\nhello\r\n0\r\n\r\n"), true) == "hello"
+    end
+  end
+
+  describe "status line and headers" do
+    test "bad status lines" do
+      assert refused("HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.2 200 OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("http/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1  200 OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 20x OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 200OK\r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 \r\nContent-Length: 0\r\n\r\n", true)
+      assert refused("\r\nContent-Length: 0\r\n\r\n", true)
+    end
+    test "no blank line after the headers" do
+      assert refused("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", true)
+      assert refused("HTTP/1.1 200 OK\r\nContent-Length: 0", true)
+      assert refused("HTTP/1.1 200 OK", true)
+      assert refused("", true)
+    end
+    test "a bare LF" do
+      assert refused("HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n", true)
+      assert refused("HTTP/1.1 200 OK\r\nContent-Length: 0\n\n", true)
+      assert refused("HTTP/1.1 200 OK\r\nX: a\nContent-Length: 0\r\n\r\n", true)
+      assert refused("HTTP/1.1 200 OK\r\nX: a\rContent-Length: 0\r\n\r\n", true)
+    end
+    test "a header line without a colon" do
+      assert refused(ok("Content-Length 5\r\n", "hello"), true)
+    end
+    test "obsolete line folding" do
+      assert refused(ok("X-A: b\r\n c\r\nContent-Length: 0\r\n", ""), true)
+      assert refused(ok("X-A: b\r\n\tc\r\nContent-Length: 0\r\n", ""), true)
+      assert refused(ok(" Content-Length: 0\r\n", ""), true)
+    end
+    test "a name with whitespace or nothing at all" do
+      assert refused(ok("Content-Length : 0\r\n", ""), true)
+      assert refused(ok(": 0\r\n", ""), true)
+    end
+    test "control bytes in the head" do
+      assert refused(ok("X-A: b" ++ string_from_chars([char_from_int(0)]) ++ "c\r\nContent-Length: 0\r\n", ""), true)
+    end
+  end
+
+  describe "size limits" do
+    test "a whole response over 98304 bytes is refused" do
+      let huge =
+        ok(
+          "X-Pad: " ++
+          String.repeat("a", 40000) ++
+          "\r\nContent-Length: 65536\r\n",
+          String.repeat("a", 65536)
+        )
+      assert String.byte_size(huge) > 98304
+      assert refused(huge, true)
+    end
+    test "a big header block is fine while the whole stays under the limit" do
+      let r =
+        ok(
+          "X-Pad: " ++
+          String.repeat("a", 20000) ++
+          "\r\nContent-Length: 65536\r\n",
+          String.repeat("a", 65536)
+        )
+      assert String.byte_size(r) <= 98304
+      assert String.byte_size(body_of(r, true)) == 65536
+    end
+  end
+
+end

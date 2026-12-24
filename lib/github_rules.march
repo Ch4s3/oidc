@@ -1,0 +1,58 @@
+mod Oidc.GitHub.Rules do
+
+  cap verified
+
+  doc """The whole publishing decision over plain values. `Oidc.GitHub.authorize` decides through this, so the lemmas below describe the code that runs."""
+  fn permitted(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Bool | _ == (repository == policy_repository && owner == policy_owner && dispatched && on_branch && protected && workflow && direct && environment) } do
+    repository == policy_repository && owner == policy_owner && dispatched && on_branch && protected && workflow && direct && environment
+  end
+
+  doc """A run from any other repository is refused, whatever else matches."""
+  @[lemma]
+  fn wrong_repository_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | repository == policy_repository || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """A run under any other owner is refused, even from the enrolled repository ID."""
+  @[lemma]
+  fn wrong_owner_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | owner == policy_owner || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """Only a manual `workflow_dispatch` run can publish."""
+  @[lemma]
+  fn wrong_event_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | dispatched || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """A run on any ref but the enrolled branch is refused."""
+  @[lemma]
+  fn wrong_branch_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | on_branch || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """A run on an unprotected ref is refused."""
+  @[lemma]
+  fn unprotected_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | protected || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """A run of any workflow file but the enrolled one is refused."""
+  @[lemma]
+  fn wrong_workflow_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | workflow || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """A job from a reusable workflow, which another repository may control, is refused."""
+  @[lemma]
+  fn reusable_workflow_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | direct || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+  doc """A run outside the enrolled environment is refused."""
+  @[lemma]
+  fn wrong_environment_denied(repository : Int, policy_repository : Int, owner : Int, policy_owner : Int, dispatched : Bool, on_branch : Bool, protected : Bool, workflow : Bool, direct : Bool, environment : Bool) : { Unit | environment || !permitted(repository, policy_repository, owner, policy_owner, dispatched, on_branch, protected, workflow, direct, environment) } do
+    ()
+  end
+
+end
